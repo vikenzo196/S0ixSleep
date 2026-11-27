@@ -40,7 +40,7 @@ fi
 # Configuration: KEY=value lines, see s0ixsleep.conf.
 WAIT=2; PERIOD=50; SAFETY=3600; GT_RESET=0; EC_IGNORE=; EC_WAKE=; EC_REPLAY=1; WAKE_GPE=; LID_EC=
 LOW_BATTERY_SLEEP=10; LOW_BATTERY_AWAKE=4; BAG_GUARD=60; BAG_GUARD_AC=0; SLEEP_IF_DOWN=; SLEEP_L12=; AWAKE_L12=0
-SAFETY_FULL=0; SAFETY_FULL_ABOVE=40; DARK_WAKE_SLEEP=0
+SAFETY_FULL=0; SAFETY_FULL_ABOVE=40; DARK_WAKE_SLEEP=0; HPET_FIX=0
 [ -f "$CONF" ] && . "$CONF"
 sysctl -w debug.s0ix.period="$PERIOD" >/dev/null
 if ! sysctl -w debug.s0ix.wait="$WAIT" >/dev/null 2>&1; then
@@ -57,6 +57,10 @@ sysctl -w debug.s0ix.ec_replay="$EC_REPLAY" >/dev/null 2>&1
 if [ -n "$SLEEP_L12" ]; then
   if sysctl -w debug.s0ix.l12="$SLEEP_L12" >/dev/null 2>&1; then log "PCI-PM L1.2 in sleep on $SLEEP_L12"
   else log "SLEEP_L12=$SLEEP_L12 refused (no such root port, no device behind it, or no L1.2 support on both ends)"; fi
+fi
+if [ "$HPET_FIX" = 1 ]; then
+  if sysctl -w debug.s0ix.hpet_fix=1 >/dev/null 2>&1; then log "HPET comparators of the halted HPET set to all ones"
+  else log "HPET_FIX refused (no Intel HPET, or kext older than 0.1.7)"; fi
 fi
 if [ "$AWAKE_L12" = 1 ] && [ -n "$SLEEP_L12" ]; then
   if sysctl -w debug.s0ix.l12_awake=1 >/dev/null 2>&1; then log "ASPM L1.2 also while awake on $SLEEP_L12"
