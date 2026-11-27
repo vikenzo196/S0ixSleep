@@ -179,6 +179,22 @@ int battRefresh = 1;                       // 1 = re-read 5, 15, 30 and 60 s aft
 constexpr unsigned MaxBatteries = 2;
 IOACPIPlatformDevice *batteries[MaxBatteries];
 uint32_t batteryCount = 0, battNotifies = 0, battMsg[3], battCap = 0;
+// Dark wake quiet (debug.s0ix.dark_quiet): powerd holds every dark wake ~45 s with "PM configd - Wait for Device
+// enumeration" until the IOService root reports busy -> quiet (IOBusyInterest). After an S3 wake the devices re-enumerate
+// and that happens within seconds; after this sleep nothing re-enumerates, so powerd waits for its timeout. With
+// dark_quiet=1 the root is made busy and quiet once, 2 and 6 s into each dark wake, and powerd lets the machine sleep
+// as soon as its other assertions allow.
+int darkQuiet = 0;
+uint32_t quietRuns = 0, quietLeft = 0;
+thread_call_t quietCall = nullptr;
+// HPET comparators (debug.s0ix.hpet_fix): AppleHPET programs timers 0-3 with comparator 0 and leaves the HPET halted with
+// its main counter at 0. On Alder Lake-P that keeps a PCH low power mode requirement unmet (LPM "VNN misc" bit 19).
+// hpet_fix=1 puts the comparators of a halted HPET back to all ones (the reset value), now and before each sleep.
+int hpetFixOn = 0;
+uint32_t hpetFixes = 0, hpetGen = 0xFFFFFFFFU;
+IOMemoryMap *hpetMap = nullptr;
+volatile uint32_t *hpetMmio = nullptr;
+void hpetFix();
 bool batteriesSearched = false;
 thread_call_t battCall = nullptr;
 volatile uint32_t battLeft = 0;            // re-reads still to do in the current series
@@ -936,6 +952,7 @@ void leaveMwait(const ApicSave &s) {
 
 // ─── the wait ───────────────────────────────────────────────────────────────────────────────────
 void s0ixWait(void *) {
+	if (hpetFixOn) hpetFix();
 	runHooks(S0ixHookEnter, 0);
 	l12Apply();
 	cfgwApply();
@@ -1167,6 +1184,59 @@ void battWork(thread_call_param_t, thread_call_param_t) {
 	}
 }
 
+void quietWork(thread_call_param_t, thread_call_param_t) {
+	if (IOService *root = IOService::getServiceRoot()) {
+		root->adjustBusy(1);
+		root->adjustBusy(-1);
+		quietRuns++;
+	}
+	if (quietLeft && --quietLeft && quietCall) {
+		uint64_t deadline;
+		clock_interval_to_deadline(4, kSecondScale, &deadline);
+		thread_call_enter_delayed(quietCall, deadline);
+	}
+}
+
+bool hpetMapNow() {
+	if (hpetMmio) return true;
+	OSIterator *it = IOService::getMatchingServices(IOService::nameMatching("PNP0103"));
+	OSObject *o = it ? it->getNextObject() : nullptr;
+	IOService *dev = o ? OSDynamicCast(IOService, o) : nullptr;
+	IODeviceMemory *mem = dev ? dev->getDeviceMemoryWithIndex(0) : nullptr;
+	const uint64_t base = mem ? mem->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone) : 0;
+	if (it) it->release();
+	if (!base || (base & 0x3FF)) return false;
+	IOMemoryMap *m = nullptr;
+	if (IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(base, 0x400, kIODirectionInOut)) {
+		m = md->map(kIOMapInhibitCache);
+		md->release();
+	}
+	if (!m) return false;
+	auto *h = reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress());
+	if (h[0] == 0xFFFFFFFFU || ((h[0] >> 16) & 0xFFFF) != 0x8086) { m->release(); return false; }   // Intel HPET only
+	hpetMap = m;
+	hpetMmio = h;
+	return true;
+}
+
+// Called in thread context and inside the wait (interrupts off): plain MMIO only.
+void hpetFix() {
+	volatile uint32_t *h = hpetMmio;
+	if (!h) return;
+	hpetGen = h[0x10 / 4];
+	if (hpetGen & 1) return;   // running: a comparator matters, leave it
+	const unsigned timers = ((h[0] >> 8) & 0x1F) + 1;
+	for (unsigned i = 0; i < timers && i < 32; i++) {
+		volatile uint32_t *t = h + (0x100 + 0x20 * i) / 4;
+		const bool wide = (t[0] & (1U << 5)) && !(t[0] & (1U << 8));   // 64-bit capable, not forced to 32-bit mode
+		if (t[2] != 0xFFFFFFFFU || (wide && t[3] != 0xFFFFFFFFU)) {
+			t[2] = 0xFFFFFFFFU;
+			if (wide) t[3] = 0xFFFFFFFFU;
+			hpetFixes++;
+		}
+	}
+}
+
 IOReturn sleepInterest(void *, void *, UInt32 type, IOService *, void *arg, vm_size_t) {
 	if ((type == kIOMessageSystemCapabilityChange || type == kIOMessageSystemWillPowerOn || type == kIOMessageSystemHasPoweredOn) &&
 	    userWakeCall && __atomic_exchange_n(&userWakePending, false, __ATOMIC_ACQ_REL)) {
@@ -1192,6 +1262,14 @@ IOReturn sleepInterest(void *, void *, UInt32 type, IOService *, void *arg, vm_s
 		auto *p = static_cast<IOPMSystemCapabilityChangeParameters *>(arg);
 		battCap = (p->fromCapabilities & 0xFF) << 16 | (p->toCapabilities & 0xFF) << 8 | (p->changeFlags & 0xFF);
 		battWake = (p->toCapabilities & ~p->fromCapabilities) != 0;
+		// Into a dark wake from sleep: CPU without graphics, after the change.
+		if (darkQuiet && quietCall && (p->changeFlags & kIOPMSystemCapabilityDidChange) && !(p->fromCapabilities & kIOPMSystemCapabilityCPU) &&
+		    (p->toCapabilities & kIOPMSystemCapabilityCPU) && !(p->toCapabilities & kIOPMSystemCapabilityGraphics)) {
+			quietLeft = 2;
+			uint64_t deadline;
+			clock_interval_to_deadline(2, kSecondScale, &deadline);
+			thread_call_enter_delayed(quietCall, deadline);
+		}
 	}
 	if (type == kIOMessageSystemWillPowerOn || type == kIOMessageSystemHasPoweredOn || type == kIOMessageSystemCapabilityChange)
 		battMsg[type == kIOMessageSystemWillPowerOn ? 0 : type == kIOMessageSystemHasPoweredOn ? 1 : 2]++;
@@ -1443,6 +1521,96 @@ int mmioHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	}
 	return 0;
 }
+int darkQuietHandler(struct sysctl_oid *o, void *, int, struct sysctl_req *r) { return intHandler(o, &darkQuiet, 0, 1, r); }
+int hpetFixHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int value = hpetFixOn;
+	const int error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error || !req->newptr) return error;
+	if (value != 0 && value != 1) return EINVAL;
+	if (value && !hpetMapNow()) return ENOENT;
+	hpetFixOn = value;
+	if (value) hpetFix();
+	return 0;
+}
+// ACPI evaluation for experiments (debug.s0ix.acpi, -s0ixdebug only): "pep N" / "ms N" evaluate function N of the Power
+// Engine device's _DSM with the Intel / Microsoft Modern Standby UUID (revision 0, empty package), "\PATH" or "\PATH N"
+// evaluates a named object, with one integer argument if given. Reading returns the last call and its result.
+char acpiText[160] = "-";
+unsigned decField(const char *&p) { unsigned v = 0; while (*p == ' ') p++; while (*p >= '0' && *p <= '9') v = v * 10 + (unsigned)(*p++ - '0'); return v; }
+int acpiHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	char buf[160];
+	strlcpy(buf, acpiText, sizeof(buf));
+	const int error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (error || !req->newptr) return error;
+	OSIterator *it = IOService::getMatchingServices(IOService::nameMatching("INT33A1"));
+	OSObject *o = it ? it->getNextObject() : nullptr;
+	IOACPIPlatformDevice *pep = o && o->metaCast("IOACPIPlatformDevice") ? static_cast<IOACPIPlatformDevice *>(o) : nullptr;
+	if (pep) pep->retain();
+	if (it) it->release();
+	if (!pep) return ENOENT;
+	static const uint8_t intelUuid[16] = {0xa0, 0x40, 0xeb, 0xc4, 0xd2, 0x6c, 0xe2, 0x11, 0xbc, 0xfd, 0x08, 0x00, 0x20, 0x0c, 0x9a, 0x66};
+	static const uint8_t msUuid[16] = {0x56, 0x0d, 0xe0, 0x11, 0x64, 0xce, 0xce, 0x47, 0x83, 0x7b, 0x1f, 0x89, 0x8f, 0x9a, 0xa4, 0x61};
+	OSObject *result = nullptr;
+	IOReturn e = kIOReturnBadArgument;
+	const char *p = buf;
+	char what[96];
+	if (!strncmp(p, "pep ", 4) || !strncmp(p, "ms ", 3)) {
+		const bool ms = p[0] == 'm';
+		p += ms ? 3 : 4;
+		const unsigned fn = decField(p);
+		OSObject *params[4] = {OSData::withBytes(ms ? msUuid : intelUuid, 16), OSNumber::withNumber(0ULL, 32), OSNumber::withNumber((unsigned long long)fn, 32),
+			OSArray::withCapacity(1)};
+		e = params[0] && params[1] && params[2] && params[3] ? pep->evaluateObject("_DSM", &result, params, 4) : kIOReturnNoMemory;
+		for (auto *q : params) if (q) q->release();
+		snprintf(what, sizeof(what), "%s %u", ms ? "ms" : "pep", fn);
+	} else if (p[0] == '\\') {
+		char path[80];
+		size_t n = 0;
+		while (p[n] && p[n] != ' ' && n + 1 < sizeof(path)) { path[n] = p[n]; n++; }
+		path[n] = 0;
+		p += n;
+		while (*p == ' ') p++;
+		if (*p >= '0' && *p <= '9') {
+			const unsigned a = decField(p);
+			OSObject *params[1] = {OSNumber::withNumber((unsigned long long)a, 32)};
+			e = params[0] ? pep->evaluateObject(path, &result, params, 1) : kIOReturnNoMemory;
+			if (params[0]) params[0]->release();
+			snprintf(what, sizeof(what), "%s %u", path, a);
+		} else {
+			e = pep->evaluateObject(path, &result);
+			snprintf(what, sizeof(what), "%s", path);
+		}
+	} else {
+		pep->release();
+		return EINVAL;
+	}
+	pep->release();
+	char res[48] = "none";
+	if (OSNumber *num = OSDynamicCast(OSNumber, result)) snprintf(res, sizeof(res), "0x%llx", num->unsigned64BitValue());
+	else if (OSData *d = OSDynamicCast(OSData, result)) {
+		const uint8_t *b = static_cast<const uint8_t *>(d->getBytesNoCopy());
+		const unsigned len = d->getLength();
+		snprintf(res, sizeof(res), "buf%u:%02x%02x%02x%02x", len, len > 0 ? b[0] : 0, len > 1 ? b[1] : 0, len > 2 ? b[2] : 0, len > 3 ? b[3] : 0);
+	} else if (OSArray *a = OSDynamicCast(OSArray, result)) snprintf(res, sizeof(res), "pkg%u", a->getCount());
+	else if (result) strlcpy(res, "object", sizeof(res));
+	if (result) result->release();
+	snprintf(acpiText, sizeof(acpiText), "%s: ret=0x%x result=%s", what, (unsigned)e, res);
+	return 0;
+}
+// I/O port access for experiments (debug.s0ix.io, -s0ixdebug only): "PORT" reads a byte, "PORT=VAL" writes one (hex).
+char ioText[32] = "-";
+int ioHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	char buf[32];
+	strlcpy(buf, ioText, sizeof(buf));
+	const int error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (error || !req->newptr) return error;
+	const char *p = buf;
+	const uint64_t port = hexField64(p, "=");
+	if (port > 0xFFFF) return EINVAL;
+	if (*p == '=') { p++; outb((uint16_t)port, (uint8_t)hexField64(p, "")); }
+	snprintf(ioText, sizeof(ioText), "%llx=%02x", port, inb((uint16_t)port));
+	return 0;
+}
 int pciDiagHandler(struct sysctl_oid *o, void *, int, struct sysctl_req *r) {
 	const int error = intHandler(o, &pciDiag, 0, 1, r);
 	if (!error && r->newptr && pciDiag) preparePci();
@@ -1585,13 +1753,13 @@ int statHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 		" sleeps=%u reason=0x%x loops=%llu ms=%llu pkg_mw=%llu core_mw=%llu psys_mw=%llu hwp=0x%llx gpe_en=%s"
 		" ec_ign=%u ec_q=%x,%x,%x,%x userwake=%u gt=%d/0x%x hooks=%u/%u"
 		" mwait=%u period_ms=%d timer_irqs=%u core_c7_ms=%llu apic_found=0x%llx mwait_fail=%u"
-		 " pc=2:%u,3:%u,6:%u,7:%u,8:%u,9:%u,10:%u res_ok=0x%x ec_replay=%d replayed=%u/%u wake_gpe=%s gpe_sts=%s>%s lid_ec=%s lid=%d>%d/%u batt=%d/%u/%u battmsg=%u/%u/%u battcap=%06x cfgw=%u/%u l12=%u/%u/%u l12_awake=%d/%u ish=%d/%u/%u/0x%x pit=%d/%u/0x%x>0x%x/0x%x",
+		 " pc=2:%u,3:%u,6:%u,7:%u,8:%u,9:%u,10:%u res_ok=0x%x ec_replay=%d replayed=%u/%u wake_gpe=%s gpe_sts=%s>%s lid_ec=%s lid=%d>%d/%u batt=%d/%u/%u battmsg=%u/%u/%u battcap=%06x quiet=%d/%u hpet=%d/%u/0x%x cfgw=%u/%u l12=%u/%u/%u l12_awake=%d/%u ish=%d/%u/%u/0x%x pit=%d/%u/0x%x>0x%x/0x%x",
 		route, enabled, platformReady, lps0, pm1Sts, gpe0Sts, gpe0Bytes, ecCmd, ecData, ecGpe, kbc, intel, hwpCap, waitPkg, tscPerMs,
 		shared.sleeps, lastReason, lastLoops, lastMs, lastPkgMw, lastCoreMw, lastPsysMw, lastHwp, en,
 		ecIgnored, ecLast[0], ecLast[1], ecLast[2], ecLast[3], userWakes, gtReset, gtResult, hookCount, hookCalls,
 		lastMwait, periodMs, mwaitIrqs, coreC7Ms, apicFound, mwaitFail,
 		resPm[0], resPm[1], resPm[2], resPm[3], resPm[4], resPm[5], resPm[6], resOk, ecReplay, replayedLast, replayedTotal,
-		wakeGpeText[0] ? wakeGpeText : "-", s0, s1, lidText, lidEntry, lidLast, lidErrors, battRefresh, batteryCount, battNotifies, battMsg[0], battMsg[1], battMsg[2], battCap, cfgwCount, cfgwApplied, l12Count, l12Applied, l12Skipped, l12Awake, l12AwakeRuns, ishWake, ishRuns, ishOk, ishLast, pitStop, pitStops, pitStatusBefore, pitStatusAfter, pitStatus());
+		wakeGpeText[0] ? wakeGpeText : "-", s0, s1, lidText, lidEntry, lidLast, lidErrors, battRefresh, batteryCount, battNotifies, battMsg[0], battMsg[1], battMsg[2], battCap, darkQuiet, quietRuns, hpetFixOn, hpetFixes, hpetGen, cfgwCount, cfgwApplied, l12Count, l12Applied, l12Skipped, l12Awake, l12AwakeRuns, ishWake, ishRuns, ishOk, ishLast, pitStop, pitStops, pitStatusBefore, pitStatusAfter, pitStatus());
 	return sysctl_handle_string(oidp, statText, sizeof(statText), req);
 }
 
@@ -1620,6 +1788,10 @@ SYSCTL_PROC(_debug_s0ix, OID_AUTO, ec_ignore, CTLTYPE_STRING | CTLFLAG_RW, nullp
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, ec_wake, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 1, listHandler, "A", "only these EC events wake (hex)");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, lid_ec, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, lidHandler, "A", "lid state in EC RAM: byte.bit (hex), ~ = inverted");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, wake_gpe, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 2, listHandler, "A", "extra GPEs that wake (hex)");
+SYSCTL_PROC(_debug_s0ix, OID_AUTO, dark_quiet, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, darkQuietHandler, "I", "1 = end powerd's device enumeration wait in dark wakes");
+SYSCTL_PROC(_debug_s0ix, OID_AUTO, hpet_fix, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, hpetFixHandler, "I", "1 = comparators of a halted HPET to all ones, now and before each sleep");
+SYSCTL_PROC(_debug_s0ix, OID_AUTO, acpi, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, acpiHandler, "A", "evaluate: pep N, ms N (PEP _DSM function N), \\PATH [N]");
+SYSCTL_PROC(_debug_s0ix, OID_AUTO, io, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, ioHandler, "A", "I/O port byte: PORT reads, PORT=VAL writes (hex)");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, stat, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, statHandler, "A", "status");
 
 void S0ix::install(KernelPatcher &patcher) {
@@ -1647,6 +1819,7 @@ void S0ix::install(KernelPatcher &patcher) {
 		battCall = thread_call_allocate(battWork, nullptr);
 		ishCall = thread_call_allocate(ishWork, nullptr);
 		l12AwakeCall = thread_call_allocate(l12AwakeWork, nullptr);
+		quietCall = thread_call_allocate(quietWork, nullptr);
 		if (PE_parse_boot_argn("s0ixbatt", arg, sizeof(arg)) && arg[0] == '0') battRefresh = 0;
 		battStart(16, 15, 20);   // boot: every 15 s from 20 s to about 4 min
 		rdmsrCarefully = patcher.solveSymbol(KernelPatcher::KernelID, "_rdmsr_carefully");
@@ -1677,7 +1850,11 @@ void S0ix::install(KernelPatcher &patcher) {
 		sysctl_register_oid(&sysctl__debug_s0ix_mmio);
 		sysctl_register_oid(&sysctl__debug_s0ix_pit);
 		sysctl_register_oid(&sysctl__debug_s0ix_ish);
+		sysctl_register_oid(&sysctl__debug_s0ix_acpi);
+		sysctl_register_oid(&sysctl__debug_s0ix_io);
 	}
+	sysctl_register_oid(&sysctl__debug_s0ix_dark_quiet);
+	sysctl_register_oid(&sysctl__debug_s0ix_hpet_fix);
 	sysctl_register_oid(&sysctl__debug_s0ix_safety);
 	sysctl_register_oid(&sysctl__debug_s0ix_batt_refresh);
 	sysctl_register_oid(&sysctl__debug_s0ix_gtreset);

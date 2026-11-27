@@ -124,7 +124,15 @@ handled during the wait), and a wake nobody asked for would leave the laptop run
 daemon therefore watches every wake from s0ix sleep (all settings in `s0ixsleep.conf`):
 
 - **Hourly dark wake** (`SAFETY=3600`): the machine wakes in the dark (display off, about 45 s) and goes back
-  to sleep, so the checks below also run during a long sleep.
+  to sleep, so the checks below also run during a long sleep. With `SAFETY_FULL=10800` the interval is 3 hours
+  while the charge is above `SAFETY_FULL_ABOVE` (40 %) or on AC power: fewer dark wakes when there is plenty of
+  battery left (at 5 W, 3 hours of sleep take about 23 % of a 66 Wh battery, so the guard still runs well before
+  10 %).
+- **Short dark wakes** (`DARK_WAKE_SLEEP=10`, off by default): on battery, once the battery guard has checked the
+  charge, a dark wake goes back to sleep after 10 s. macOS itself keeps every dark wake about 45 s (powerd holds a
+  "Wait for Device enumeration" assertion until its timeout), which is most of the energy a dark wake costs.
+  Only when it is still a dark wake (no graphics capability, `battcap=` from kext 0.1.6), the display is off and
+  nobody touched the keyboard or trackpad.
 - **Battery guard**: on battery, a clean `shutdown` when the charge is at or below `LOW_BATTERY_SLEEP` (10 %)
   a few seconds after a wake, or `LOW_BATTERY_AWAKE` (4 %) at any time. A drained battery would otherwise
   end in a hard power loss.
