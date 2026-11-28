@@ -1461,6 +1461,9 @@ void battWork(thread_call_param_t, thread_call_param_t) {
 	}
 }
 
+constexpr unsigned C10LogMax = 16;
+PgEvt c10Log[C10LogMax];
+uint32_t c10Count = 0, c10Last = 0;
 void pgWork(thread_call_param_t, thread_call_param_t) {
 	if (!pgMmio) return;
 	const uint32_t p0 = pgMmio[0x1D90 / 4], p1 = pgMmio[0x1D94 / 4];
@@ -1469,6 +1472,13 @@ void pgWork(thread_call_param_t, thread_call_param_t) {
 	if ((!pgCount || p0 != pgLast0 || p1 != pgLast1) && pgCount < PgLogMax) {
 		pgLog[pgCount++] = {(uint32_t)(ns / 1000000ULL), p0, p1};
 		pgLast0 = p0; pgLast1 = p1;
+	}
+	{   // PMC 0x1C10/0x1C14: a counter that runs in macOS (reload 0x62) and is 0 under Linux and Windows: when does it start?
+		const uint32_t c10 = pgMmio[0x1C10 / 4], c14 = pgMmio[0x1C14 / 4];
+		if ((!c10Count || c10 != c10Last) && c10Count < C10LogMax) {
+			c10Log[c10Count++] = {(uint32_t)(ns / 1000000ULL), c10, c14};
+			c10Last = c10;
+		}
 	}
 	if (++pgTicks < 720 && pgCall) {
 		uint64_t deadline;
@@ -1497,11 +1507,14 @@ void pgStart() {
 	pgCall = thread_call_allocate(pgWork, nullptr);
 	if (pgCall) pgWork(nullptr, nullptr);
 }
-char pgText[PgLogMax * 28 + 32];
+char pgText[PgLogMax * 28 + 32 + 16 * 24];
 int pgBootHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	size_t u = (size_t)snprintf(pgText, sizeof(pgText), "n=%u ticks=%u", pgCount, pgTicks);
 	for (unsigned i = 0; i < pgCount && u + 30 < sizeof(pgText); i++)
 		u += (size_t)snprintf(pgText + u, sizeof(pgText) - u, " %u:%08x/%08x", pgLog[i].ms, pgLog[i].p0, pgLog[i].p1);
+	u += (size_t)snprintf(pgText + u, sizeof(pgText) - u, " | 1c10:");
+	for (unsigned i = 0; i < c10Count && u + 30 < sizeof(pgText); i++)
+		u += (size_t)snprintf(pgText + u, sizeof(pgText) - u, " %u:%x/%x", c10Log[i].ms, c10Log[i].p0, c10Log[i].p1);
 	return sysctl_handle_string(oidp, pgText, sizeof(pgText), req);
 }
 
