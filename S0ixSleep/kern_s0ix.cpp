@@ -1175,7 +1175,13 @@ void acpiSleepKernel(AcpiSleepCallback func, void *refcon) {
 // PMC and energy snapshots, with the power button armed for wake (macOS leaves PWRBTN_EN off: the button reaches it as an
 // EC event); at the active action (right after the halt, interrupts still off) the wake reason, the snapshots and the
 // reverse steps, then the exit hooks (graphics: GT reset). Only with debug.s0ix.enable=1, as the S3 route.
-uint32_t idleType = 0, idleSleeps = 0, idleQuiesces = 0;
+// debug.s0ix.idle_wait: 0 = XNU's own halt (XCPM's deepest C-state for the spoofed CPU model: core C6/C7 with a Comet
+// Lake spoof, so the package rarely reaches PC10); 1 = the S0ixSleep wait above runs inside the quiesce action (MWAIT
+// C10, EC event filter, lid, safety timer), then a pending interrupt (the kernel's own timer vector, deadline now) ends
+// XNU's halt at once; 2 = MWAIT C10 with interrupts as break events and the APIC as XNU left it, until an interrupt is
+// pending (no polling, no timer: wakes on the SCI of the power button or an RTC alarm only).
+int idleWait = 1;
+uint32_t idleType = 0, idleSleeps = 0, idleQuiesces = 0, idleWaitUsed = 0, idleLvt = 0;
 volatile uint32_t idleArmed = 0;
 uint16_t idlePm1EnHalt = 0, idlePm1StsWake = 0;
 bool idlePwrbtnArmed = false, idlePmc = false, idleRapl = false, idlePsys = false;
@@ -1195,6 +1201,27 @@ void idleWakeAction() { __atomic_store_n(&idleArmed, 0U, __ATOMIC_RELEASE); }
 void idleQuiesce() {
 	if (!__atomic_load_n(&idleArmed, __ATOMIC_ACQUIRE)) return;
 	idleQuiesces++;
+	if (idleWait == 1) {
+		idleWaitUsed = 1;
+		// The power button stays armed as a fallback, so XNU's halt can always be ended by hand.
+		idlePwrbtnArmed = false;
+		if (pm1En) {
+			idlePm1EnHalt = inw(pm1En);
+			if (!(idlePm1EnHalt & Pm1PwrBtn)) {
+				outw(pm1Sts, Pm1PwrBtn);
+				outw(pm1En, (uint16_t)(idlePm1EnHalt | Pm1PwrBtn));
+				idlePwrbtnArmed = true;
+			}
+		}
+		s0ixWait(nullptr);
+		// XNU's halt follows and ends only with an interrupt: make one pending now (the kernel's timer vector, as it
+		// programmed the APIC; its handler finds nothing due and re-arms the next deadline).
+		const uint32_t lvt = mwaitReady ? apicRead(0x320) : 2U << 17, v = lvt & 0xFF;   // APIC mode known only with wait 2
+		if (!(lvt & 0x10000U) && ((lvt >> 17) & 3) == 2) wrmsr(0x6E0, rdtsc() + 1000);
+		else if (v >= 0x20) { if (apicMmio) apicMmio[0x300 / 4] = (1U << 18) | v; else wrmsr(0x83F, v); }   // self IPI
+		idleLvt = lvt;
+		return;
+	}
 	if (hpetFixOn) hpetFix();
 	runHooks(S0ixHookEnter, 0);
 	l12Apply();
@@ -1227,10 +1254,33 @@ void idleQuiesce() {
 		pmcSnapshot(pmcStart);
 	}
 	idleT0 = rdtsc();
+	idleWaitUsed = 0;
+	if (idleWait == 2 && mwaitReady) {
+		idleWaitUsed = 2;
+		uint64_t n = 0;
+		for (;;) {
+			bool pending = false;
+			for (unsigned i = 0; i < 8 && !pending; i++) pending = apicRead(0x200 + 0x10 * i) != 0;   // IRR
+			if (pending) break;
+			asm volatile(".byte 0x0f, 0x01, 0xc8" : : "a"(monitorLine), "c"(0U), "d"(0U) : "memory");   // MONITOR
+			asm volatile(".byte 0x0f, 0x01, 0xc9" : : "a"(0x60U), "c"(1U) : "memory");   // MWAIT C10, interrupts break (IF=0)
+			n++;
+		}
+		lastLoops = n;
+	}
 }
 
 void idleActive() {
 	if (!__atomic_load_n(&idleArmed, __ATOMIC_ACQUIRE)) return;
+	if (idleWaitUsed == 1) {
+		idlePm1StsWake = inw(pm1Sts);
+		if (idlePwrbtnArmed) {
+			outw(pm1En, (uint16_t)(inw(pm1En) & ~Pm1PwrBtn));
+			if (idlePm1StsWake & Pm1PwrBtn) outw(pm1Sts, Pm1PwrBtn);
+		}
+		idleSleeps++;
+		return;
+	}
 	const uint64_t t1 = rdtsc(), dt = t1 - idleT0, tpms = tscPerMs;
 	if (idlePmc) { pmcSnapshot(pmcEnd); pmcHave = true; }
 	for (unsigned i = 0; i < 7; i++) resPm[i] = (idleRok & (1U << i)) && dt ? (uint32_t)((rdmsr(ResMsr[i]) - idleR0[i]) * 1000ULL / dt) : 0;
@@ -1264,8 +1314,8 @@ void idleActive() {
 	l12Restore();
 	runHooks(S0ixHookExit, reason);
 	lastReason = reason;
-	lastLoops = 0;
-	lastMwait = 3;   // Deep Idle: XNU's halt
+	if (idleWaitUsed != 2) lastLoops = 0;
+	lastMwait = idleWaitUsed == 2 ? 4 : 3;   // Deep Idle: 3 XNU's halt, 4 our interrupt-driven MWAIT
 	shared.reason = reason;
 	idleSleeps++;
 	__atomic_add_fetch(&shared.sleeps, 1, __ATOMIC_RELEASE);
@@ -1961,6 +2011,11 @@ int lidHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 }
 
 char statText[1536];
+int idleWaitHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	if (req->newptr && __atomic_load_n(&shared.sleeping, __ATOMIC_ACQUIRE)) return EBUSY;
+	return intHandler(oidp, &idleWait, 0, 2, req);
+}
+
 int statHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	char en[2 * MaxGpeBytes + 1];
 	size_t u = 0;
@@ -1978,14 +2033,14 @@ int statHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 		" sleeps=%u reason=0x%x loops=%llu ms=%llu pkg_mw=%llu core_mw=%llu psys_mw=%llu hwp=0x%llx gpe_en=%s"
 		" ec_ign=%u ec_q=%x,%x,%x,%x userwake=%u gt=%d/0x%x hooks=%u/%u"
 		" mwait=%u period_ms=%d timer_irqs=%u core_c7_ms=%llu apic_found=0x%llx mwait_fail=%u"
-		 " pc=2:%u,3:%u,6:%u,7:%u,8:%u,9:%u,10:%u res_ok=0x%x ec_replay=%d replayed=%u/%u wake_gpe=%s gpe_sts=%s>%s lid_ec=%s lid=%d>%d/%u batt=%d/%u/%u battmsg=%u/%u/%u battcap=%06x quiet=%d/%u hpet=%d/%u/0x%x cfgw=%u/%u l12=%u/%u/%u l12_awake=%d/%u ish=%d/%u/%u/0x%x pit=%d/%u/0x%x>0x%x/0x%x idle=%u/%u/%u/0x%x/0x%x",
+		 " pc=2:%u,3:%u,6:%u,7:%u,8:%u,9:%u,10:%u res_ok=0x%x ec_replay=%d replayed=%u/%u wake_gpe=%s gpe_sts=%s>%s lid_ec=%s lid=%d>%d/%u batt=%d/%u/%u battmsg=%u/%u/%u battcap=%06x quiet=%d/%u hpet=%d/%u/0x%x cfgw=%u/%u l12=%u/%u/%u l12_awake=%d/%u ish=%d/%u/%u/0x%x pit=%d/%u/0x%x>0x%x/0x%x idle=%u/%u/%u/0x%x/0x%x/%d/%u/0x%x",
 		route, enabled, platformReady, lps0, pm1Sts, gpe0Sts, gpe0Bytes, ecCmd, ecData, ecGpe, kbc, intel, hwpCap, waitPkg, tscPerMs,
 		shared.sleeps, lastReason, lastLoops, lastMs, lastPkgMw, lastCoreMw, lastPsysMw, lastHwp, en,
 		ecIgnored, ecLast[0], ecLast[1], ecLast[2], ecLast[3], userWakes, gtReset, gtResult, hookCount, hookCalls,
 		lastMwait, periodMs, mwaitIrqs, coreC7Ms, apicFound, mwaitFail,
 		resPm[0], resPm[1], resPm[2], resPm[3], resPm[4], resPm[5], resPm[6], resOk, ecReplay, replayedLast, replayedTotal,
 		wakeGpeText[0] ? wakeGpeText : "-", s0, s1, lidText, lidEntry, lidLast, lidErrors, battRefresh, batteryCount, battNotifies, battMsg[0], battMsg[1], battMsg[2], battCap, darkQuiet, quietRuns, hpetFixOn, hpetFixes, hpetGen, cfgwCount, cfgwApplied, l12Count, l12Applied, l12Skipped, l12Awake, l12AwakeRuns, ishWake, ishRuns, ishOk, ishLast, pitStop, pitStops, pitStatusBefore, pitStatusAfter, pitStatus(),
-		idleType, idleQuiesces, idleSleeps, idlePm1EnHalt, idlePm1StsWake);
+		idleType, idleQuiesces, idleSleeps, idlePm1EnHalt, idlePm1StsWake, idleWait, idleWaitUsed, idleLvt);
 	return sysctl_handle_string(oidp, statText, sizeof(statText), req);
 }
 
@@ -2057,6 +2112,7 @@ SYSCTL_PROC(_debug_s0ix, OID_AUTO, lpm_sample, CTLTYPE_INT | CTLFLAG_RW, nullptr
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, lpm, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, lpmHandler, "A", "in-wait LPM samples of the last sleep: n, offset:first/and/or, bits sometimes 0");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, long_ms, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, longMsHandler, "I", "0 or 1000-120000: one MWAIT lasts this long (lid not polled)");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, pg_boot, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, pgBootHandler, "A", "PPFEAR0/1 changes in the first 180 s after kext start: ms_since_boot:ppfear0/ppfear1");
+SYSCTL_PROC(_debug_s0ix, OID_AUTO, idle_wait, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, idleWaitHandler, "I", "Deep Idle: 0 XNU halt, 1 S0ixSleep wait in the quiesce action, 2 interrupt-driven MWAIT C10");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, stat, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, statHandler, "A", "status");
 
 void S0ix::install(KernelPatcher &patcher) {
@@ -2130,6 +2186,7 @@ void S0ix::install(KernelPatcher &patcher) {
 	sysctl_register_oid(&sysctl__debug_s0ix_ec_wake);
 	sysctl_register_oid(&sysctl__debug_s0ix_wake_gpe);
 	sysctl_register_oid(&sysctl__debug_s0ix_lid_ec);
+	sysctl_register_oid(&sysctl__debug_s0ix_idle_wait);
 	sysctl_register_oid(&sysctl__debug_s0ix_stat);
 	sysctl_register_oid(&sysctl__debug_s0ix_pg_boot);
 	pgStart();
