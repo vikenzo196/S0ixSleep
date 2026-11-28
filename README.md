@@ -43,18 +43,17 @@ After a wake caused by the user (key, lid, power button), S0ixSleep asks the pow
 (`IOPMrootDomain::requestUserActive`), otherwise macOS would stay in a dark wake with the display off.
 
 **This is not real S0ix.** macOS has no driver for the Intel PMC, so the package does not reach the deep
-S0ix states that Windows uses. Devices are powered down by their macOS drivers and the CPU waits at its
-lowest level, but the machine draws more than in Windows Modern Standby: on the tested laptop about 4.9 W, so
-a full battery lasts about half a day asleep. It is meant for closing the lid and moving around, or a night
-on a charged battery, not for leaving a laptop asleep in a bag for days.
+S0ix states that Windows uses (SLP_S0). Devices are powered down by their macOS drivers and the CPU waits at its
+lowest level: on the tested laptop the whole machine draws about 0.8 W asleep, about 1 % of the battery per
+hour (an 8-hour night took 8 %). Without the PCIe and graphics settings described below it was about 4.9 W.
 
 ## Results (Galaxy Book3 Ultra)
 
 | | |
 |---|---|
 | Wake | lid open, any key, power button; display back in about 2 s |
-| Whole machine while asleep (battery gauge, `tools/sleep-power.sh`) | about 4.9 W (66 Wh battery: about 13 h) |
-| CPU package while asleep (RAPL) | about 0.3 W, PC10 87% of the time, with `SLEEP_L12` and the display engine in DC5 (graphics kext); about 1.8 W in PC3 without them; 2.9 W with `wait 1` |
+| Whole machine while asleep (battery gauge) | about 0.8 W: an 8-hour night on battery took 8 % (86 % → 78 %) |
+| CPU package while asleep (RAPL) | about 0.2-0.3 W, PC10 87-95 % of the time, with `SLEEP_L12`, `HPET_FIX=1`, `PERIOD=500` and the display engine in DC5 (graphics kext); about 1.5-1.8 W in PC3 without L1.2; 2.9 W with `wait 1` |
 | Fans, power LED | off (with the SSDT that tells the EC about Modern Standby) |
 | Time to fall asleep | about 17 s, mostly powerd's own dark wake delay |
 
@@ -123,7 +122,7 @@ macOS cannot see the battery while it sleeps this way (the embedded controller's
 handled during the wait), and a wake nobody asked for would leave the laptop running in a closed bag. The
 daemon therefore watches every wake from s0ix sleep (all settings in `s0ixsleep.conf`):
 
-- **Hourly dark wake** (`SAFETY=3600`): the machine wakes in the dark (display off, about 45 s) and goes back
+- **Hourly dark wake** (`SAFETY=3600`): the machine wakes in the dark (display off, about 15-45 s) and goes back
   to sleep, so the checks below also run during a long sleep. With `SAFETY_FULL=10800` the interval is 3 hours
   while the charge is above `SAFETY_FULL_ABOVE` (40 %) or on AC power: fewer dark wakes when there is plenty of
   battery left (at 5 W, 3 hours of sleep take about 23 % of a 66 Wh battery, so the guard still runs well before
@@ -132,7 +131,8 @@ daemon therefore watches every wake from s0ix sleep (all settings in `s0ixsleep.
   charge, a dark wake goes back to sleep after 10 s. macOS itself keeps every dark wake about 45 s (powerd holds a
   "Wait for Device enumeration" assertion until its timeout), which is most of the energy a dark wake costs.
   Only when it is still a dark wake (no graphics capability, `battcap=` from kext 0.1.6), the display is off and
-  nobody touched the keyboard or trackpad.
+  nobody touched the keyboard or trackpad. On the tested machine macOS ignored that sleep request, and its dark wakes
+  now end after about 13 s by themselves, so the setting stays off there.
 - **Battery guard**: on battery, a clean `shutdown` when the charge is at or below `LOW_BATTERY_SLEEP` (10 %)
   a few seconds after a wake, or `LOW_BATTERY_AWAKE` (4 %) at any time. A drained battery would otherwise
   end in a hard power loss.
@@ -163,6 +163,8 @@ sysctl debug.s0ix.stat
 | `lid_ec`, `lid` | lid state location in EC RAM (`LID_EC`); its value at sleep entry > last value read / read errors |
 | `wake_gpe`, `gpe_sts` | extra wake GPEs (`WAKE_GPE`); GPE0 status at sleep entry > at wake |
 | `pc`, `res_ok` | package C-state residency of the last sleep, per mille (PC2,3,6,7,8,9,10) |
+| `hpet` | HPET comparator fix on/comparators set/timers (`HPET_FIX`) |
+| `idle` | Deep Idle sleeps and their details (only with `SSDT-S0IXIDLE`, see [Deep Idle](#deep-idle-experimental)) |
 
 ### Lid that does not always wake the laptop
 
@@ -224,6 +226,15 @@ registers before the wake hooks. `l12=` in the status shows links/applied/skippe
 for the slot; if a sleep with it does not wake, remove the setting. With `AWAKE_L12=1` the same links also use ASPM L1.2 while
 the machine is awake (`l12_awake=` in the status); the kext programs them again after each wake if needed.
 
+### HPET comparators
+
+AppleHPET programs HPET timers 0-3 with comparator 0 and leaves the HPET halted with its counter at 0. That standing
+match keeps a PCH low power mode requirement unmet (LPM "VNN misc" bit 19), which kept SLP_S0 at 0 on Tiger Lake and
+Alder Lake-P machines (found by S0ixStandby, see [Credits](#credits)). With `HPET_FIX=1` in `s0ixsleep.conf` (or
+`sudo sysctl debug.s0ix.hpet_fix=1`) S0ixSleep puts the comparators of a halted HPET back to all ones, their reset
+value, at boot and before each sleep. On the Galaxy Book3 Ultra it clears that requirement; SLP_S0 is still not reached
+there, because something else keeps the PMC from starting its S0ix entry.
+
 ### Package idle states
 
 `pc=` in the status is the share of the last sleep (per mille) the package spent in PC2, PC3, PC6, PC7,
@@ -255,6 +266,18 @@ needed changes to wake cleanly. Things to try if the display does not come back:
 - `GT_RESET=1` (Intel Gen12, Tiger Lake and newer): the same reset done by S0ixSleep itself, for graphics
   kexts that do not use the hook.
 
+### Deep Idle (experimental)
+
+Real Macs with an S0 sleep define `\_SB.LPS0` and `\_GPE.LXEN`; with both, macOS sleeps with sleep type 7 (Deep Idle,
+XNU's `acpi_idle_kernel`) instead of its S3 path. `acpi/SSDT-S0IXIDLE.dsl` defines them for Darwin. Compile it with
+`iasl` and add the `.aml` to ACPI → Add. S0ixSleep then works through platform actions around XNU's halt (service
+`S0ixSleepIdle`): by default its own wait runs there (`debug.s0ix.idle_wait=1`), with the same L1.2, HPET, EC filter,
+lid and safety timer as the S3 route. `idle_wait=0` leaves the halt to XNU, `2` is an interrupt-driven MWAIT C10.
+`IOPMDeepIdleSupported` in `ioreg -rd1 -c IOPMrootDomain` shows whether macOS took it.
+
+On the tested machine it works in short test sleeps, with PC10 up to 99.9 % (all cores in C10), but it did not reach
+SLP_S0 either, so the S3 route stays the default there. Without the SSDT nothing changes.
+
 ## Measuring
 
 `sudo tools/sleep-power.sh 1800` puts the machine to sleep for 30 minutes (lid open, on battery), wakes it
@@ -285,6 +308,11 @@ python3 tools/build.py --release --output build/RELEASE
 - [Lilu](https://github.com/acidanthera/Lilu) and [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) by acidanthera.
 - The Linux kernel's s2idle and LPS0 code (`drivers/acpi/x86/s2idle.c`) and i915 documentation, for how
   Modern Standby firmware expects to be driven.
+- [S0ixStandby](https://github.com/labrouss/S0ixStandby) by labrouss and contributors. The HPET comparator fix
+  was found independently on the Galaxy Book3 Ultra, but S0ixStandby published it first
+  ([#11](https://github.com/labrouss/S0ixStandby/pull/11), brandonedley). The optional Deep Idle mode
+  (`acpi/SSDT-S0IXIDLE`, platform actions around XNU's halt) follows S0ixStandby's Deep Idle design and its
+  `SSDT-DEEPIDLE`.
 
 ## License
 
