@@ -147,7 +147,7 @@ uint32_t lidErrors = 0;
 
 // ─── platform, read when the sleep is enabled ──────────────────────────────────────────────────
 bool platformReady = false;
-uint16_t pm1Sts = 0, gpe0Sts = 0, ecCmd = 0x66, ecData = 0x62;
+uint16_t pm1Sts = 0, pm1En = 0, gpe0Sts = 0, ecCmd = 0x66, ecData = 0x62;
 unsigned gpe0Bytes = 0;  // status bytes; the enable bytes follow them
 int ecGpe = -1, kbc = -1, waitPkg = -1, lps0 = -1;
 int intel = -1, hwpCap = 0;   // MSRs (RAPL energy, HWP) are read only on Intel family 6, HWP only with CPUID.06H:EAX[7]
@@ -305,6 +305,7 @@ bool readPlatform() {
 	const unsigned pm1Len = f[88], gpeLen = f[92];
 	if (!pm1 || pm1 > 0xFFFF || pm1Len < 4 || !gpe || gpe > 0xFFFF || gpeLen < 2) return false;
 	pm1Sts = (uint16_t)pm1;
+	pm1En = (uint16_t)(pm1 + pm1Len / 2);
 	gpe0Sts = (uint16_t)gpe;
 	gpe0Bytes = gpeLen / 2 > MaxGpeBytes ? MaxGpeBytes : gpeLen / 2;
 
@@ -1164,6 +1165,113 @@ void acpiSleepKernel(AcpiSleepCallback func, void *refcon) {
 	FunctionCast(acpiSleepKernel, orgAcpiSleep)(func, refcon);
 }
 
+// ─── Deep Idle (IOPMSystemSleepType 7) ─────────────────────────────────────────────────────────
+// With an SSDT that defines \_SB.LPS0 and \_GPE.LXEN for Darwin (acpi/SSDT-S0IXIDLE.dsl), AppleACPIPlatform publishes
+// IOPMDeepIdleSupported and macOS sleeps with sleep type 7, as real Macs do: every driver sleeps as usual, then XNU's
+// acpi_idle_kernel halts the boot CPU in its deepest C-state with the local APIC left on, and an interrupt (the SCI of
+// the power button, an RTC alarm or an armed GPE) ends the halt. acpi_sleep_kernel and the wait above are not used. The
+// platform actions of the S0ixSleepIdle service do around that halt what the wait does around its loop: at the quiesce
+// action (boot CPU, interrupts off, the other CPUs off) the HPET fix, the enter hooks, the L1.2 and cfgw writes and the
+// PMC and energy snapshots, with the power button armed for wake (macOS leaves PWRBTN_EN off: the button reaches it as an
+// EC event); at the active action (right after the halt, interrupts still off) the wake reason, the snapshots and the
+// reverse steps, then the exit hooks (graphics: GT reset). Only with debug.s0ix.enable=1, as the S3 route.
+uint32_t idleType = 0, idleSleeps = 0, idleQuiesces = 0;
+volatile uint32_t idleArmed = 0;
+uint16_t idlePm1EnHalt = 0, idlePm1StsWake = 0;
+bool idlePwrbtnArmed = false, idlePmc = false, idleRapl = false, idlePsys = false;
+uint64_t idleT0 = 0, idleE0 = 0, idleC0 = 0, idleS0 = 0, idleR0[7];
+uint32_t idleRok = 0;
+
+void idleSleepAction() {
+	uint32_t t = 0;
+	if (IOPMrootDomain *root = IOService::getPMRootDomain())
+		if (auto *n = OSDynamicCast(OSNumber, root->getProperty("IOPMSystemSleepType"))) t = n->unsigned32BitValue();
+	idleType = t;
+	__atomic_store_n(&idleArmed, (t == 7 && enabled == 1 && platformReady) ? 1U : 0U, __ATOMIC_RELEASE);
+}
+
+void idleWakeAction() { __atomic_store_n(&idleArmed, 0U, __ATOMIC_RELEASE); }
+
+void idleQuiesce() {
+	if (!__atomic_load_n(&idleArmed, __ATOMIC_ACQUIRE)) return;
+	idleQuiesces++;
+	if (hpetFixOn) hpetFix();
+	runHooks(S0ixHookEnter, 0);
+	l12Apply();
+	cfgwApply();
+	if (pciDiag && pciCount) { pciSnapshot(pciSleep); pciSnaps++; }
+	const unsigned nb = gpe0Bytes;
+	for (unsigned i = 0; i < nb; i++) {
+		gpeStsStart[i] = inb(port(gpe0Sts, i));
+		gpeEn[i] = inb(port(gpe0Sts, nb + i));
+	}
+	idlePwrbtnArmed = false;
+	if (pm1En) {
+		idlePm1EnHalt = inw(pm1En);
+		if (!(idlePm1EnHalt & Pm1PwrBtn)) {
+			outw(pm1Sts, Pm1PwrBtn);   // a stale status would end the halt at once
+			outw(pm1En, (uint16_t)(idlePm1EnHalt | Pm1PwrBtn));
+			idlePwrbtnArmed = true;
+		}
+	}
+	idleRapl = intel == 1;
+	idleE0 = idleRapl ? rdmsr(MsrPkgEnergy) & 0xFFFFFFFFULL : 0;
+	idleC0 = idleRapl ? rdmsr(MsrPp0Energy) & 0xFFFFFFFFULL : 0;
+	idlePsys = idleRapl && (resOk & (1U << 8));
+	idleS0 = idlePsys ? rdmsr(0x64D) & 0xFFFFFFFFULL : 0;
+	idleRok = resOk;
+	for (unsigned i = 0; i < 7; i++) idleR0[i] = (idleRok & (1U << i)) ? rdmsr(ResMsr[i]) : 0;
+	idlePmc = pmcDiag && pmcMmio;
+	if (idlePmc) {
+		pmcMmio[0x1048 / 4] = pmcMmio[0x1048 / 4] | (1U << 28);   // ETR3: clear the latched low power mode status
+		pmcSnapshot(pmcStart);
+	}
+	idleT0 = rdtsc();
+}
+
+void idleActive() {
+	if (!__atomic_load_n(&idleArmed, __ATOMIC_ACQUIRE)) return;
+	const uint64_t t1 = rdtsc(), dt = t1 - idleT0, tpms = tscPerMs;
+	if (idlePmc) { pmcSnapshot(pmcEnd); pmcHave = true; }
+	for (unsigned i = 0; i < 7; i++) resPm[i] = (idleRok & (1U << i)) && dt ? (uint32_t)((rdmsr(ResMsr[i]) - idleR0[i]) * 1000ULL / dt) : 0;
+	const uint64_t ms = tpms ? dt / tpms : 0;
+	lastMs = ms;
+	if (idleRapl && ms) {
+		const uint64_t e1 = rdmsr(MsrPkgEnergy) & 0xFFFFFFFFULL, c1 = rdmsr(MsrPp0Energy) & 0xFFFFFFFFULL;
+		const uint32_t esu = (uint32_t)(rdmsr(MsrRaplPowerUnit) >> 8) & 0x1F;
+		lastPkgMw = (((e1 - idleE0) & 0xFFFFFFFFULL) * 1000000ULL >> esu) / ms;
+		lastPsysMw = idlePsys ? ((((rdmsr(0x64D) & 0xFFFFFFFFULL) - idleS0) & 0xFFFFFFFFULL) * 1000000ULL >> esu) / ms : 0;
+		lastCoreMw = (((c1 - idleC0) & 0xFFFFFFFFULL) * 1000000ULL >> esu) / ms;
+	} else lastPkgMw = lastCoreMw = lastPsysMw = 0;
+	// What ended the halt: the status bits are still set here (ACPI clears them once interrupts are back on).
+	const unsigned nb = gpe0Bytes;
+	const uint16_t pm1 = inw(pm1Sts);
+	idlePm1StsWake = pm1;
+	for (unsigned i = 0; i < nb; i++) gpeStsEnd[i] = inb(port(gpe0Sts, i));
+	uint32_t reason = 0;
+	if (pm1 & Pm1PwrBtn) reason = 1;
+	else if (pm1 & Pm1Rtc) reason = 2;
+	else for (unsigned i = 0; i < nb && !reason; i++) {
+		const uint8_t rise = gpeStsEnd[i] & (uint8_t)~gpeStsStart[i] & gpeEn[i];
+		if (rise) reason = 0x100 + i * 8 + (unsigned)__builtin_ctz(rise);
+	}
+	if (!reason) reason = 5;   // another interrupt
+	if (idlePwrbtnArmed) {   // back as macOS had it; the status it does not handle is cleared
+		outw(pm1En, (uint16_t)(inw(pm1En) & ~Pm1PwrBtn));
+		if (pm1 & Pm1PwrBtn) outw(pm1Sts, Pm1PwrBtn);
+	}
+	cfgwRestore();
+	l12Restore();
+	runHooks(S0ixHookExit, reason);
+	lastReason = reason;
+	lastLoops = 0;
+	lastMwait = 3;   // Deep Idle: XNU's halt
+	shared.reason = reason;
+	idleSleeps++;
+	__atomic_add_fetch(&shared.sleeps, 1, __ATOMIC_RELEASE);
+	if (reason == 1 || reason >= 0x100) __atomic_store_n(&userWakePending, true, __ATOMIC_RELEASE);
+}
+
 // ─── full wake ──────────────────────────────────────────────────────────────────────────────────
 void userWakeWork(thread_call_param_t, thread_call_param_t) {
 	IOPMrootDomain *root = IOService::getPMRootDomain();
@@ -1852,7 +1960,7 @@ int lidHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	return parseLid(buf) ? 0 : EINVAL;
 }
 
-char statText[1024];
+char statText[1536];
 int statHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	char en[2 * MaxGpeBytes + 1];
 	size_t u = 0;
@@ -1870,17 +1978,53 @@ int statHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 		" sleeps=%u reason=0x%x loops=%llu ms=%llu pkg_mw=%llu core_mw=%llu psys_mw=%llu hwp=0x%llx gpe_en=%s"
 		" ec_ign=%u ec_q=%x,%x,%x,%x userwake=%u gt=%d/0x%x hooks=%u/%u"
 		" mwait=%u period_ms=%d timer_irqs=%u core_c7_ms=%llu apic_found=0x%llx mwait_fail=%u"
-		 " pc=2:%u,3:%u,6:%u,7:%u,8:%u,9:%u,10:%u res_ok=0x%x ec_replay=%d replayed=%u/%u wake_gpe=%s gpe_sts=%s>%s lid_ec=%s lid=%d>%d/%u batt=%d/%u/%u battmsg=%u/%u/%u battcap=%06x quiet=%d/%u hpet=%d/%u/0x%x cfgw=%u/%u l12=%u/%u/%u l12_awake=%d/%u ish=%d/%u/%u/0x%x pit=%d/%u/0x%x>0x%x/0x%x",
+		 " pc=2:%u,3:%u,6:%u,7:%u,8:%u,9:%u,10:%u res_ok=0x%x ec_replay=%d replayed=%u/%u wake_gpe=%s gpe_sts=%s>%s lid_ec=%s lid=%d>%d/%u batt=%d/%u/%u battmsg=%u/%u/%u battcap=%06x quiet=%d/%u hpet=%d/%u/0x%x cfgw=%u/%u l12=%u/%u/%u l12_awake=%d/%u ish=%d/%u/%u/0x%x pit=%d/%u/0x%x>0x%x/0x%x idle=%u/%u/%u/0x%x/0x%x",
 		route, enabled, platformReady, lps0, pm1Sts, gpe0Sts, gpe0Bytes, ecCmd, ecData, ecGpe, kbc, intel, hwpCap, waitPkg, tscPerMs,
 		shared.sleeps, lastReason, lastLoops, lastMs, lastPkgMw, lastCoreMw, lastPsysMw, lastHwp, en,
 		ecIgnored, ecLast[0], ecLast[1], ecLast[2], ecLast[3], userWakes, gtReset, gtResult, hookCount, hookCalls,
 		lastMwait, periodMs, mwaitIrqs, coreC7Ms, apicFound, mwaitFail,
 		resPm[0], resPm[1], resPm[2], resPm[3], resPm[4], resPm[5], resPm[6], resOk, ecReplay, replayedLast, replayedTotal,
-		wakeGpeText[0] ? wakeGpeText : "-", s0, s1, lidText, lidEntry, lidLast, lidErrors, battRefresh, batteryCount, battNotifies, battMsg[0], battMsg[1], battMsg[2], battCap, darkQuiet, quietRuns, hpetFixOn, hpetFixes, hpetGen, cfgwCount, cfgwApplied, l12Count, l12Applied, l12Skipped, l12Awake, l12AwakeRuns, ishWake, ishRuns, ishOk, ishLast, pitStop, pitStops, pitStatusBefore, pitStatusAfter, pitStatus());
+		wakeGpeText[0] ? wakeGpeText : "-", s0, s1, lidText, lidEntry, lidLast, lidErrors, battRefresh, batteryCount, battNotifies, battMsg[0], battMsg[1], battMsg[2], battCap, darkQuiet, quietRuns, hpetFixOn, hpetFixes, hpetGen, cfgwCount, cfgwApplied, l12Count, l12Applied, l12Skipped, l12Awake, l12AwakeRuns, ishWake, ishRuns, ishOk, ishLast, pitStop, pitStops, pitStatusBefore, pitStatusAfter, pitStatus(),
+		idleType, idleQuiesces, idleSleeps, idlePm1EnHalt, idlePm1StsWake);
 	return sysctl_handle_string(oidp, statText, sizeof(statText), req);
 }
 
 } // namespace
+
+// Platform action client for Deep Idle sleeps (see idleQuiesce): matches IOResources once S0ixSleep is published. XNU
+// installs a service's IOPlatform*Action properties into its sleep/wake action queues after start() returns.
+class S0ixSleepIdle : public IOService {
+	OSDeclareDefaultStructors(S0ixSleepIdle)
+public:
+	using IOService::callPlatformFunction;
+	bool start(IOService *provider) override;
+	IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
+	                              void *param3, void *param4) override;
+};
+
+OSDefineMetaClassAndStructors(S0ixSleepIdle, IOService)
+
+bool S0ixSleepIdle::start(IOService *provider) {
+	if (!IOService::start(provider)) return false;
+	constexpr unsigned long long priority = 0x8000;
+	setProperty("IOPlatformSleepAction", priority, 32);
+	setProperty("IOPlatformWakeAction", priority, 32);
+	setProperty("IOPlatformQuiesceAction", priority, 32);
+	setProperty("IOPlatformActiveAction", priority, 32);
+	registerService();
+	return true;
+}
+
+IOReturn S0ixSleepIdle::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1,
+                                             void *param2, void *param3, void *param4) {
+	if (functionName) {
+		if (functionName->isEqualTo("IOPlatformSleepAction")) { idleSleepAction(); return kIOReturnSuccess; }
+		if (functionName->isEqualTo("IOPlatformWakeAction")) { idleWakeAction(); return kIOReturnSuccess; }
+		if (functionName->isEqualTo("IOPlatformQuiesceAction")) { idleQuiesce(); return kIOReturnSuccess; }
+		if (functionName->isEqualTo("IOPlatformActiveAction")) { idleActive(); return kIOReturnSuccess; }
+	}
+	return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+}
 
 SYSCTL_NODE(_debug, OID_AUTO, s0ix, CTLFLAG_RW, 0, "S0ixSleep");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, enable, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, enableHandler, "I", "1 = sleep in s0ix instead of S3");

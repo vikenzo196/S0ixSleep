@@ -60,7 +60,10 @@ def main():
                 CFBundleInfoDictionaryVersion='6.0', CFBundleVersion=VERSION, CFBundleShortVersionString=VERSION,
                 OSBundleCompatibleVersion='0.1.0', OSBundleRequired='Root', OSBundleLibraries=libs,
                 IOKitPersonalities={IDENT: dict(CFBundleIdentifier=IDENT, IOClass=NAME, IOMatchCategory=NAME,
-                                                IOProviderClass='IOResources', IOResourceMatch='IOKit')})
+                                                IOProviderClass='IOResources', IOResourceMatch='IOKit'),
+                                    IDENT + '.idle': dict(CFBundleIdentifier=IDENT, IOClass=NAME + 'Idle',
+                                                          IOMatchCategory=NAME + 'Idle', IOProviderClass='IOResources',
+                                                          IOResourceMatch='S0ixSleep')})
     (bundle / 'Info.plist').write_bytes(plistlib.dumps(info))
     run(['xcrun', 'dsymutil', exe, '-o', out / (NAME + '.kext.dSYM')])
     run(['xcrun', 'strip', '-S', exe])
