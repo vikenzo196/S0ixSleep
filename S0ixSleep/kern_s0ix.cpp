@@ -1191,6 +1191,15 @@ uint32_t idleType = 0, idleSleeps = 0, idleQuiesces = 0, idleWaitUsed = 0, idleL
 int idleOff = 1, idleEcWake = 1;
 mach_vm_address_t pmExitHaltToOff = 0, realNcpusAddr = 0, cpuNumberFn = 0;
 uint32_t idleOffs = 0, idleOffFail = 0, idleRtcB = 0, idleRtcC = 0;
+// debug.s0ix.idle_cb: 1 = AppleACPIPlatform's own Deep Idle callback runs before the wait (it arms the wake GPEs and the
+// RTC), 0 = it is skipped (the wait polls the power button, the RTC status and the EC itself). PPFEAR0/1 (PCH power
+// gating) are kept at the sleep action, the quiesce action, before and after that callback (idle_pg).
+int idleCb = 1;
+uint32_t idlePg[8];
+extern volatile uint32_t *pgMmio;
+void idlePgAt(unsigned i) {
+	if (pgMmio && i < 4) { idlePg[2 * i] = pgMmio[0x1D90 / 4]; idlePg[2 * i + 1] = pgMmio[0x1D94 / 4]; }
+}
 volatile uint32_t idleArmed = 0;
 uint16_t idlePm1EnHalt = 0, idlePm1StsWake = 0;
 bool idlePwrbtnArmed = false, idlePmc = false, idleRapl = false, idlePsys = false;
@@ -1202,6 +1211,8 @@ void idleSleepAction() {
 	if (IOPMrootDomain *root = IOService::getPMRootDomain())
 		if (auto *n = OSDynamicCast(OSNumber, root->getProperty("IOPMSystemSleepType"))) t = n->unsigned32BitValue();
 	idleType = t;
+	for (auto &v : idlePg) v = 0;
+	idlePgAt(0);
 	__atomic_store_n(&idleArmed, (t == 7 && enabled == 1 && platformReady) ? 1U : 0U, __ATOMIC_RELEASE);
 }
 
@@ -1306,13 +1317,16 @@ uint32_t idleRouted = 0;
 void idleQuiesce() {
 	if (!__atomic_load_n(&idleArmed, __ATOMIC_ACQUIRE)) return;
 	idleQuiesces++;
+	idlePgAt(1);
 	idleWaitUsed = 0;
 	if (orgAcpiIdle && (idleWait == 1 || idleWait == 2)) return;   // in the callback, see acpiIdleKernel
 	if (idleWait == 1) idleWaitRun(); else idlePrep();
 }
 
 void idleCallback(void *refcon) {
-	if (idleOrgFunc) idleOrgFunc(refcon);
+	idlePgAt(2);
+	if (idleOrgFunc && idleCb) idleOrgFunc(refcon);
+	idlePgAt(3);
 	if (idleWait == 1) idleWaitRun(); else idlePrep();
 }
 
@@ -2078,6 +2092,11 @@ int idleEcHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) 
 	return intHandler(oidp, &idleEcWake, 0, 1, req);
 }
 
+int idleCbHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	if (req->newptr && __atomic_load_n(&shared.sleeping, __ATOMIC_ACQUIRE)) return EBUSY;
+	return intHandler(oidp, &idleCb, 0, 1, req);
+}
+
 int idleWaitHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	if (req->newptr && __atomic_load_n(&shared.sleeping, __ATOMIC_ACQUIRE)) return EBUSY;
 	return intHandler(oidp, &idleWait, 0, 2, req);
@@ -2100,7 +2119,7 @@ int statHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 		" sleeps=%u reason=0x%x loops=%llu ms=%llu pkg_mw=%llu core_mw=%llu psys_mw=%llu hwp=0x%llx gpe_en=%s"
 		" ec_ign=%u ec_q=%x,%x,%x,%x userwake=%u gt=%d/0x%x hooks=%u/%u"
 		" mwait=%u period_ms=%d timer_irqs=%u core_c7_ms=%llu apic_found=0x%llx mwait_fail=%u"
-		 " pc=2:%u,3:%u,6:%u,7:%u,8:%u,9:%u,10:%u res_ok=0x%x ec_replay=%d replayed=%u/%u wake_gpe=%s gpe_sts=%s>%s lid_ec=%s lid=%d>%d/%u batt=%d/%u/%u battmsg=%u/%u/%u battcap=%06x quiet=%d/%u hpet=%d/%u/0x%x cfgw=%u/%u l12=%u/%u/%u l12_awake=%d/%u ish=%d/%u/%u/0x%x pit=%d/%u/0x%x>0x%x/0x%x idle=%u/%u/%u/0x%x/0x%x/%d/%u/0x%x idle_off=%d/%u/0x%x idle_ec=%d rtc_bc=0x%x/0x%x idle_route=%d/%u",
+		 " pc=2:%u,3:%u,6:%u,7:%u,8:%u,9:%u,10:%u res_ok=0x%x ec_replay=%d replayed=%u/%u wake_gpe=%s gpe_sts=%s>%s lid_ec=%s lid=%d>%d/%u batt=%d/%u/%u battmsg=%u/%u/%u battcap=%06x quiet=%d/%u hpet=%d/%u/0x%x cfgw=%u/%u l12=%u/%u/%u l12_awake=%d/%u ish=%d/%u/%u/0x%x pit=%d/%u/0x%x>0x%x/0x%x idle=%u/%u/%u/0x%x/0x%x/%d/%u/0x%x idle_off=%d/%u/0x%x idle_ec=%d rtc_bc=0x%x/0x%x idle_route=%d/%u idle_cb=%d idle_pg=%08x/%08x,%08x/%08x,%08x/%08x,%08x/%08x idle_fn=0x%llx",
 		route, enabled, platformReady, lps0, pm1Sts, gpe0Sts, gpe0Bytes, ecCmd, ecData, ecGpe, kbc, intel, hwpCap, waitPkg, tscPerMs,
 		shared.sleeps, lastReason, lastLoops, lastMs, lastPkgMw, lastCoreMw, lastPsysMw, lastHwp, en,
 		ecIgnored, ecLast[0], ecLast[1], ecLast[2], ecLast[3], userWakes, gtReset, gtResult, hookCount, hookCalls,
@@ -2108,7 +2127,8 @@ int statHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 		resPm[0], resPm[1], resPm[2], resPm[3], resPm[4], resPm[5], resPm[6], resOk, ecReplay, replayedLast, replayedTotal,
 		wakeGpeText[0] ? wakeGpeText : "-", s0, s1, lidText, lidEntry, lidLast, lidErrors, battRefresh, batteryCount, battNotifies, battMsg[0], battMsg[1], battMsg[2], battCap, darkQuiet, quietRuns, hpetFixOn, hpetFixes, hpetGen, cfgwCount, cfgwApplied, l12Count, l12Applied, l12Skipped, l12Awake, l12AwakeRuns, ishWake, ishRuns, ishOk, ishLast, pitStop, pitStops, pitStatusBefore, pitStatusAfter, pitStatus(),
 		idleType, idleQuiesces, idleSleeps, idlePm1EnHalt, idlePm1StsWake, idleWait, idleWaitUsed, idleLvt,
-		idleOff, idleOffs, idleOffFail, idleEcWake, idleRtcB, idleRtcC, orgAcpiIdle ? 1 : 0, idleRouted);
+		idleOff, idleOffs, idleOffFail, idleEcWake, idleRtcB, idleRtcC, orgAcpiIdle ? 1 : 0, idleRouted, idleCb,
+		idlePg[0], idlePg[1], idlePg[2], idlePg[3], idlePg[4], idlePg[5], idlePg[6], idlePg[7], reinterpret_cast<uint64_t>(idleOrgFunc));
 	return sysctl_handle_string(oidp, statText, sizeof(statText), req);
 }
 
@@ -2182,6 +2202,7 @@ SYSCTL_PROC(_debug_s0ix, OID_AUTO, long_ms, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, pg_boot, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, pgBootHandler, "A", "PPFEAR0/1 changes in the first 180 s after kext start: ms_since_boot:ppfear0/ppfear1");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, idle_off, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, idleOffHandler, "I", "Deep Idle wait: 1 = other CPUs halted to off first, as for S3");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, idle_ecwake, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, idleEcHandler, "I", "Deep Idle wait: 1 = the EC's GPE wakes (through the EC event filter)");
+SYSCTL_PROC(_debug_s0ix, OID_AUTO, idle_cb, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, idleCbHandler, "I", "Deep Idle: 1 = run AppleACPIPlatform's callback before the wait, 0 = skip it");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, idle_wait, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, idleWaitHandler, "I", "Deep Idle: 0 XNU halt, 1 S0ixSleep wait in the quiesce action, 2 interrupt-driven MWAIT C10");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, stat, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, statHandler, "A", "status");
 
@@ -2273,6 +2294,7 @@ void S0ix::install(KernelPatcher &patcher) {
 	sysctl_register_oid(&sysctl__debug_s0ix_wake_gpe);
 	sysctl_register_oid(&sysctl__debug_s0ix_lid_ec);
 	sysctl_register_oid(&sysctl__debug_s0ix_idle_wait);
+	sysctl_register_oid(&sysctl__debug_s0ix_idle_cb);
 	sysctl_register_oid(&sysctl__debug_s0ix_idle_off);
 	sysctl_register_oid(&sysctl__debug_s0ix_idle_ecwake);
 	sysctl_register_oid(&sysctl__debug_s0ix_stat);
