@@ -195,6 +195,19 @@ uint32_t hpetFixes = 0, hpetGen = 0xFFFFFFFFU;
 IOMemoryMap *hpetMap = nullptr;
 volatile uint32_t *hpetMmio = nullptr;
 void hpetFix();
+// S0i2.0 debugging (-s0ixdebug only). debug.s0ix.lpm_sample=1: right after every MWAIT exit inside the wait, read the
+// six live low power mode status maps (PWRM 0x1C5C-0x1C70), the six latched maps (0x1C3C-0x1C50, captured by the PMC
+// at each C10 entry, so one sample per period of the state at entry) and PPFEAR0/1 (0x1D90, 0x1D94); per register keep
+// AND, OR, the first sample and, per bit, how many samples had it at 0 (debug.s0ix.lpm). Note: the live maps are read
+// just AFTER the package left C10, with the CPU and the OPI link awake again, so the CPU/OPI related bits (map4 bit 0
+// CPU_C10_REQ, map0 OPIOPLL_OFF...) read 0 by construction there; for those the latched maps count.
+// debug.s0ix.long_ms=N (1000-120000): one MWAIT lasts N ms (capped at the safety timer) and the lid is not polled, as
+// the macOS S0ix precedents do (one halt of 50-70 s): a wake event is noticed at the next timer expiry only.
+int lpmSample = 0, longMs = 0;
+constexpr unsigned LpmRegs = 14;
+constexpr uint16_t LpmOff[LpmRegs] = {0x1C5C, 0x1C60, 0x1C64, 0x1C68, 0x1C6C, 0x1C70, 0x1D90, 0x1D94,
+	0x1C3C, 0x1C40, 0x1C44, 0x1C48, 0x1C4C, 0x1C50};
+uint32_t lpmAnd[LpmRegs], lpmOr[LpmRegs], lpmFirst[LpmRegs], lpmZero[LpmRegs][32], lpmSamples = 0;
 bool batteriesSearched = false;
 thread_call_t battCall = nullptr;
 volatile uint32_t battLeft = 0;            // re-reads still to do in the current series
@@ -387,8 +400,8 @@ struct PmcRange { uint16_t off, count; };
 // ETR3 (0x1048) bit 28 clears the latched status; the kext clears it at the start of each wait when pmc_diag is on, so
 // the latch shows the conditions at this sleep's first C10 entry.
 constexpr PmcRange PmcRanges[] = {{0x1048, 1}, {0x1098, 1}, {0x10B4, 3}, {0x1700, 48}, {0x193C, 1}, {0x1B0C, 1}, {0x1B50, 48},
-	{0x1C34, 24}, {0x1D90, 3}};
-constexpr unsigned PmcDwords = 1 + 1 + 3 + 48 + 1 + 1 + 48 + 24 + 3;
+	{0x1C34, 24}, {0x1D90, 3}, {0x1400, 16}, {0x1CA0, 8}, {0x1D80, 4}, {0x1DE0, 2}, {0x1200, 2}, {0x1910, 2}};
+constexpr unsigned PmcDwords = 1 + 1 + 3 + 48 + 1 + 1 + 48 + 24 + 3 + 16 + 8 + 4 + 2 + 2 + 2;
 // Low power mode requirements, as Linux pmc_core_get_tgl_lpm_reqs: _DSM 57a6512e-3979-4e9d-9708-ff13b2508972 function 1 of
 // the Intel Power Engine device (INT33A1) returns a buffer of 8 modes x maps requirement dwords.
 uint32_t lpmReq[64];
@@ -445,8 +458,8 @@ void readLpmReqs() {
 }
 
 void preparePmc() {
-	if (pmcDiag) readLpmReqs();
-	if (!pmcDiag || pmcMmio || intel != 1) return;
+	if (pmcDiag || lpmSample) readLpmReqs();
+	if (!(pmcDiag || lpmSample) || pmcMmio || intel != 1) return;
 	UInt32 base = 0;
 	const IOReturn e = ecDevice ? ecDevice->evaluateInteger("\\PWRM", &base) : kIOReturnNotFound;
 	pmcEvalErr = (uint32_t)e;
@@ -768,6 +781,11 @@ bool ishHandshake() {
 	ishLast = ishRd(IshFwSts);
 	if (ishLast == 0xFFFFFFFFU) { ishUp = false; return false; }
 	if ((ishLast & 3) == 3 && (ishRd(IshHostComm) & 0x80)) { ishUp = true; ishOk++; return true; }   // already up
+	{   // FWSTS bits 15:12: only after reset (0), waiting for the host (4) or running (15); other states are a firmware
+		// still booting or stuck, where a reset notify only makes it worse
+		const uint32_t st = (ishLast >> 12) & 0xF;
+		if (st != 0 && st != 4 && st != 15) { ishUp = false; return false; }
+	}
 	ishWr(IshHostComm, ishRd(IshHostComm) | 0x80);         // host ready
 	ishWr(IshRmp2, 1);                                      // DMA enabled
 	ishWr(IshI2hDrbl, 0);
@@ -799,11 +817,9 @@ bool ishHandshake() {
 // Shutdown and restart: as Linux ish_shutdown, DMA off and host not ready before D3, so that the firmware is not left
 // waiting on a host that is gone (it then ignored the next boot's handshake).
 void ishShutdown() {
-	if (!ishUp || !ishMmio || !ishCfg) return;
-	ishWr(IshRmp2, 0);
-	for (unsigned i = 0; i < 20 && (ishRd(IshFwSts) & 0xF0000U); i++) IODelay(5000);
-	ishWr(IshHostComm, ishRd(IshHostComm) & ~0x80U);
-	ishCfgWr16(ishPm + 4, (uint16_t)((ishCfg32(ishPm + 4) & ~3U) | 3U));
+	// Nothing to do, as Linux ish_shutdown on this ISH: no RMP2=0 and no D3. Putting the ISH into D3 after its firmware
+	// ran powers its SRAM down and leaves it stuck (FWSTS state 3/6) across warm reboots until a full power cycle
+	// (labrouss/S0ixStandby #7 on the same 8086:51FC; seen here on 28 Nov).
 	ishUp = false;
 }
 uint32_t ishChecks = 0;
@@ -999,14 +1015,20 @@ void s0ixWait(void *) {
 	}
 	ApicSave as {};
 	const bool mw = wait == 2 && mwaitReady && tpms && enterMwait(as);
-	const uint64_t mwPeriod = tpms * (uint64_t)periodMs;
+	const bool longOn = mw && longMs > 0;
+	const uint64_t mwPeriod = tpms * (uint64_t)(longOn ? longMs : periodMs);
+	const bool lpmOn = mw && lpmSample && pmcMmio;
+	if (lpmOn) {
+		for (unsigned k = 0; k < LpmRegs; k++) { lpmAnd[k] = 0xFFFFFFFFU; lpmOr[k] = 0; lpmFirst[k] = 0; for (auto &z : lpmZero[k]) z = 0; }
+		lpmSamples = 0;
+	}
 	const uint32_t irq0 = gS0ixTimerIrqs;
 	const uint64_t c70 = mw && (rok & (1U << 7)) ? rdmsr(0x3FE) : 0;
 	// Lid state from EC RAM. Our own EC transaction can raise the EC's SCI: clear that GPE status again unless a
 	// real event is pending (SCI_EVT), so polling never looks like an EC wake.
 	const int la = lidAddr;
 	const uint8_t lbit = (uint8_t)(1U << lidBit);
-	const bool linv = lidInvert, lidOn = la >= 0 && platformReady && tpms;
+	const bool linv = lidInvert, lidOn = la >= 0 && platformReady && tpms && !longOn;
 	bool lidWasClosed = false;
 	uint64_t lidNext = 0;
 	auto lidPoll = [&]() -> int {   // 1 open, 0 closed, -1 error
@@ -1028,6 +1050,7 @@ void s0ixWait(void *) {
 		lidWasClosed = o == 0;
 		lidNext = rdtsc() + tpms * 500;
 	}
+	bool ecMore = false;
 	while (!reason) {
 		const uint16_t pm1 = inw(pm1Sts);
 		if (pm1 & Pm1PwrBtn) reason = 1;
@@ -1044,6 +1067,7 @@ void s0ixWait(void *) {
 						replayMap[q >> 5] |= 1U << (q & 31);
 						outb(port(gpe0Sts, i), rise);   // clear this GPE only
 						snap[i] = g & (uint8_t)~rise;
+						if (inb(ecCmd) & 0x20) ecMore = true;   // more events queued: do not wait a long period for each
 						continue;
 					}
 				}
@@ -1060,9 +1084,23 @@ void s0ixWait(void *) {
 		}
 		if (mw) {
 			if (reason) break;
-			wrmsr(0x6E0, rdtsc() + mwPeriod);
+			// With long waits, a period right after an ignorable EC event that left more events queued is the short one, so
+			// the queue drains at the normal pace and a real wake event behind it is not delayed by long_ms per event.
+			uint64_t deadline = rdtsc() + (ecMore ? tpms * (uint64_t)periodMs : mwPeriod);
+			ecMore = false;
+			if (longOn && safety && deadline > t0 + safety) deadline = t0 + safety;
+			wrmsr(0x6E0, deadline);
 			asm volatile(".byte 0x0f, 0x01, 0xc8" : : "a"(monitorLine), "c"(0U), "d"(0U) : "memory");   // MONITOR
 			asm volatile("sti\n\t.byte 0x0f, 0x01, 0xc9\n\tcli" : : "a"(0x60U), "c"(1U) : "memory");   // MWAIT C10
+			if (lpmOn) {   // first thing after C10 (the package is already awake again: see the note at lpmSample)
+				for (unsigned k = 0; k < LpmRegs; k++) {
+					const uint32_t v = pmcMmio[LpmOff[k] / 4];
+					if (!lpmSamples) lpmFirst[k] = v;
+					lpmAnd[k] &= v; lpmOr[k] |= v;
+					for (unsigned b = 0; b < 32; b++) if (!(v & (1U << b))) lpmZero[k][b]++;
+				}
+				lpmSamples++;
+			}
 		} else if (wait >= 1 && waitPkg == 1 && tpms) tpause(rdtsc() + tpms);   // ~1 ms
 		else spin(2000);
 		++loops;
@@ -1522,6 +1560,31 @@ int mmioHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	return 0;
 }
 int darkQuietHandler(struct sysctl_oid *o, void *, int, struct sysctl_req *r) { return intHandler(o, &darkQuiet, 0, 1, r); }
+int lpmSampleHandler(struct sysctl_oid *o, void *, int, struct sysctl_req *r) {
+	const int error = intHandler(o, &lpmSample, 0, 1, r);
+	if (!error && r->newptr && lpmSample && platformReady) preparePmc();   // otherwise prepare() maps it at enable
+	return error;
+}
+int longMsHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int value = longMs;
+	const int error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error || !req->newptr) return error;
+	if (value != 0 && (value < 1000 || value > 120000)) return EINVAL;
+	longMs = value;
+	return 0;
+}
+// debug.s0ix.lpm: "n=<samples>" then per register "<offset>:first/and/or" and the bits that were 0 in some but not all
+// samples as "b<bit>=<count>" (a bit 0 in every sample shows as 0 in "or").
+char lpmText[8192];
+int lpmHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	size_t u = (size_t)snprintf(lpmText, sizeof(lpmText), "n=%u", lpmSamples);
+	for (unsigned k = 0; k < LpmRegs && u + 64 < sizeof(lpmText); k++) {
+		u += (size_t)snprintf(lpmText + u, sizeof(lpmText) - u, " %x:%08x/%08x/%08x", LpmOff[k], lpmFirst[k], lpmAnd[k], lpmOr[k]);
+		for (unsigned b = 0; b < 32 && u + 16 < sizeof(lpmText); b++)
+			if (lpmZero[k][b] && lpmZero[k][b] < lpmSamples) u += (size_t)snprintf(lpmText + u, sizeof(lpmText) - u, ",b%u=%u", b, lpmZero[k][b]);
+	}
+	return sysctl_handle_string(oidp, lpmText, sizeof(lpmText), req);
+}
 int hpetFixHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	int value = hpetFixOn;
 	const int error = sysctl_handle_int(oidp, &value, 0, req);
@@ -1792,6 +1855,9 @@ SYSCTL_PROC(_debug_s0ix, OID_AUTO, dark_quiet, CTLTYPE_INT | CTLFLAG_RW, nullptr
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, hpet_fix, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, hpetFixHandler, "I", "1 = comparators of a halted HPET to all ones, now and before each sleep");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, acpi, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, acpiHandler, "A", "evaluate: pep N, ms N (PEP _DSM function N), \\PATH [N]");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, io, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, ioHandler, "A", "I/O port byte: PORT reads, PORT=VAL writes (hex)");
+SYSCTL_PROC(_debug_s0ix, OID_AUTO, lpm_sample, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, lpmSampleHandler, "I", "1 = sample the live LPM maps and PPFEAR after every MWAIT exit in the wait");
+SYSCTL_PROC(_debug_s0ix, OID_AUTO, lpm, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, lpmHandler, "A", "in-wait LPM samples of the last sleep: n, offset:first/and/or, bits sometimes 0");
+SYSCTL_PROC(_debug_s0ix, OID_AUTO, long_ms, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, longMsHandler, "I", "0 or 1000-120000: one MWAIT lasts this long (lid not polled)");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, stat, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, statHandler, "A", "status");
 
 void S0ix::install(KernelPatcher &patcher) {
@@ -1852,6 +1918,9 @@ void S0ix::install(KernelPatcher &patcher) {
 		sysctl_register_oid(&sysctl__debug_s0ix_ish);
 		sysctl_register_oid(&sysctl__debug_s0ix_acpi);
 		sysctl_register_oid(&sysctl__debug_s0ix_io);
+		sysctl_register_oid(&sysctl__debug_s0ix_lpm_sample);
+		sysctl_register_oid(&sysctl__debug_s0ix_lpm);
+		sysctl_register_oid(&sysctl__debug_s0ix_long_ms);
 	}
 	sysctl_register_oid(&sysctl__debug_s0ix_dark_quiet);
 	sysctl_register_oid(&sysctl__debug_s0ix_hpet_fix);
