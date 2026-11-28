@@ -208,6 +208,16 @@ constexpr unsigned LpmRegs = 14;
 constexpr uint16_t LpmOff[LpmRegs] = {0x1C5C, 0x1C60, 0x1C64, 0x1C68, 0x1C6C, 0x1C70, 0x1D90, 0x1D94,
 	0x1C3C, 0x1C40, 0x1C44, 0x1C48, 0x1C4C, 0x1C50};
 uint32_t lpmAnd[LpmRegs], lpmOr[LpmRegs], lpmFirst[LpmRegs], lpmZero[LpmRegs][32], lpmSamples = 0;
+// Boot timeline of PCH power gating (debug.s0ix.pg_boot): PPFEAR0/1 (PWRM 0x1D90/0x1D94, 1 = IP power gated) read every
+// 250 ms from kext start for 180 s; each change is kept with its time since boot (ms), to see which driver or event turns
+// a fabric segment (PSF4/PSF6) or the ISH on for good.
+constexpr unsigned PgLogMax = 96;
+struct PgEvt { uint32_t ms, p0, p1; };
+PgEvt pgLog[PgLogMax];
+uint32_t pgCount = 0, pgTicks = 0, pgLast0 = 0, pgLast1 = 0;
+IOMemoryMap *pgMap = nullptr;
+volatile uint32_t *pgMmio = nullptr;
+thread_call_t pgCall = nullptr;
 bool batteriesSearched = false;
 thread_call_t battCall = nullptr;
 volatile uint32_t battLeft = 0;            // re-reads still to do in the current series
@@ -1222,6 +1232,50 @@ void battWork(thread_call_param_t, thread_call_param_t) {
 	}
 }
 
+void pgWork(thread_call_param_t, thread_call_param_t) {
+	if (!pgMmio) return;
+	const uint32_t p0 = pgMmio[0x1D90 / 4], p1 = pgMmio[0x1D94 / 4];
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	if ((!pgCount || p0 != pgLast0 || p1 != pgLast1) && pgCount < PgLogMax) {
+		pgLog[pgCount++] = {(uint32_t)(ns / 1000000ULL), p0, p1};
+		pgLast0 = p0; pgLast1 = p1;
+	}
+	if (++pgTicks < 720 && pgCall) {
+		uint64_t deadline;
+		clock_interval_to_deadline(250, kMillisecondScale, &deadline);
+		thread_call_enter_delayed(pgCall, deadline);
+	}
+}
+void pgStart() {
+	{   // Intel family 6 only: the PMC is at 0xFE000000 on Cannon Point and later PCHs
+		uint32_t r[4];
+		asm volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(0U), "c"(0U));
+		if (r[1] != 0x756E6547U || r[3] != 0x49656E69U || r[2] != 0x6C65746EU) return;   // "GenuineIntel"
+		asm volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(1U), "c"(0U));
+		if (((r[0] >> 8) & 0xF) != 6) return;
+	}
+	IOMemoryMap *m = nullptr;
+	if (IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(0xFE000000ULL, 0x2000, kIODirectionInOut)) {
+		m = md->map(kIOMapInhibitCache);
+		md->release();
+	}
+	if (!m) return;
+	auto *r = reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress());
+	if (r[0x1B54 / 4] == 0xFFFFFFFFU && r[0x1B60 / 4] == 0xFFFFFFFFU) { m->release(); return; }   // no PMC there
+	pgMap = m;
+	pgMmio = r;
+	pgCall = thread_call_allocate(pgWork, nullptr);
+	if (pgCall) pgWork(nullptr, nullptr);
+}
+char pgText[PgLogMax * 28 + 32];
+int pgBootHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	size_t u = (size_t)snprintf(pgText, sizeof(pgText), "n=%u ticks=%u", pgCount, pgTicks);
+	for (unsigned i = 0; i < pgCount && u + 30 < sizeof(pgText); i++)
+		u += (size_t)snprintf(pgText + u, sizeof(pgText) - u, " %u:%08x/%08x", pgLog[i].ms, pgLog[i].p0, pgLog[i].p1);
+	return sysctl_handle_string(oidp, pgText, sizeof(pgText), req);
+}
+
 void quietWork(thread_call_param_t, thread_call_param_t) {
 	if (IOService *root = IOService::getServiceRoot()) {
 		root->adjustBusy(1);
@@ -1858,6 +1912,7 @@ SYSCTL_PROC(_debug_s0ix, OID_AUTO, io, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, 
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, lpm_sample, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, lpmSampleHandler, "I", "1 = sample the live LPM maps and PPFEAR after every MWAIT exit in the wait");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, lpm, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, lpmHandler, "A", "in-wait LPM samples of the last sleep: n, offset:first/and/or, bits sometimes 0");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, long_ms, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, longMsHandler, "I", "0 or 1000-120000: one MWAIT lasts this long (lid not polled)");
+SYSCTL_PROC(_debug_s0ix, OID_AUTO, pg_boot, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, pgBootHandler, "A", "PPFEAR0/1 changes in the first 180 s after kext start: ms_since_boot:ppfear0/ppfear1");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, stat, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, statHandler, "A", "status");
 
 void S0ix::install(KernelPatcher &patcher) {
@@ -1932,5 +1987,7 @@ void S0ix::install(KernelPatcher &patcher) {
 	sysctl_register_oid(&sysctl__debug_s0ix_wake_gpe);
 	sysctl_register_oid(&sysctl__debug_s0ix_lid_ec);
 	sysctl_register_oid(&sysctl__debug_s0ix_stat);
+	sysctl_register_oid(&sysctl__debug_s0ix_pg_boot);
+	pgStart();
 	SYSLOG("s0ix", "acpi_sleep_kernel route %d, requestUserActive %s", route, requestUserActive ? "found" : "missing");
 }
