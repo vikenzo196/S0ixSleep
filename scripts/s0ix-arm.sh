@@ -39,7 +39,7 @@ fi
 
 # Configuration: KEY=value lines, see s0ixsleep.conf.
 WAIT=2; PERIOD=50; SAFETY=3600; GT_RESET=0; EC_IGNORE=; EC_WAKE=; EC_REPLAY=1; WAKE_GPE=; LID_EC=
-LOW_BATTERY_SLEEP=10; LOW_BATTERY_AWAKE=4; BAG_GUARD=60; BAG_GUARD_AC=0; SLEEP_IF_DOWN=; SLEEP_L12=; AWAKE_L12=0
+LOW_BATTERY_SLEEP=10; LOW_BATTERY_AWAKE=4; LOW_BATTERY_MV=0; BAG_GUARD=60; BAG_GUARD_AC=0; SLEEP_IF_DOWN=; SLEEP_L12=; AWAKE_L12=0
 SAFETY_FULL=0; SAFETY_FULL_ABOVE=40; DARK_WAKE_SLEEP=0; HPET_FIX=0
 [ -f "$CONF" ] && . "$CONF"
 sysctl -w debug.s0ix.period="$PERIOD" >/dev/null
@@ -118,8 +118,18 @@ set_safety() {
   [ -z "${1:-}" ] && [ "$cur" != "$safety_set" ] && return
   sysctl -w debug.s0ix.safety="$want" >/dev/null && safety_set=$want && log "dark wake every $want s (battery $(battery))"
 }
+# Battery voltage in mV (0 if unknown).
+battery_mv() { ioreg -rn AppleSmartBattery 2>/dev/null | awk '$1 == "\"Voltage\"" {print $3; f = 1; exit} END {if (!f) print 0}'; }
+# A low charge is believed only if the voltage is low too (LOW_BATTERY_MV, 0 = off): the EC's wrong readings come with
+# the voltage of a well charged battery, and under load the voltage only drops, so a real low charge is never ignored.
+low_but_high_voltage() {   # $1 charge, $2 label
+  local mv; [ "$LOW_BATTERY_MV" -gt 0 ] 2>/dev/null || return 1
+  mv=$(battery_mv); [ "${mv:-0}" -ge "$LOW_BATTERY_MV" ] || return 1
+  log "battery $1% ($2) but $mv mV >= LOW_BATTERY_MV $LOW_BATTERY_MV ($(battery_raw)): wrong reading, ignored"
+}
 check_battery() {   # $1 threshold, $2 label
   local pct src; read -r pct src <<< "$(battery)"
+  if [ "$src" = BAT ] && [ -n "$pct" ] && [ "$pct" -le "$1" ] && low_but_high_voltage "$pct" "$2"; then pct=$(( $1 + 1 )); fi
   if [ "$src" != BAT ] || [ -z "$pct" ] || [ "$pct" -gt "$1" ]; then
     if [ "$low_suspect" = 1 ]; then
       low_suspect=0
@@ -133,7 +143,7 @@ check_battery() {   # $1 threshold, $2 label
     log "battery $pct% <= $1% (awake, $(battery_raw)): reading again in 70 s"
     sleep 70
     read -r pct src <<< "$(battery)"
-    if [ "$src" = BAT ] && [ -n "$pct" ] && [ "$pct" -le "$1" ]; then
+    if [ "$src" = BAT ] && [ -n "$pct" ] && [ "$pct" -le "$1" ] && ! low_but_high_voltage "$pct" "awake, again"; then
       log "battery $pct% <= $1% again ($(battery_raw)): clean shutdown"
       shutdown -h now; idle
     fi
