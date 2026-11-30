@@ -135,7 +135,9 @@ daemon therefore watches every wake from s0ix sleep (all settings in `s0ixsleep.
   now end after about 13 s by themselves, so the setting stays off there.
 - **Battery guard**: on battery, a clean `shutdown` when the charge is at or below `LOW_BATTERY_SLEEP` (10 %)
   a few seconds after a wake, or `LOW_BATTERY_AWAKE` (4 %) at any time. A drained battery would otherwise
-  end in a hard power loss.
+  end in a hard power loss. With `LOW_BATTERY_MV` (off by default) a low charge counts only if the battery voltage is
+  below that value too: some ECs report a much too low capacity for a while after a wake, with the voltage of a
+  well charged battery.
 - **Bag guard** (`BAG_GUARD=60`): after a wake, if nobody touched the keyboard or trackpad and the display is
   off for 60 s, back to sleep. Only on battery: on AC power it leaves the machine to macOS's own AC sleep setting
   (`BAG_GUARD_AC=1` makes it act on AC too). `/var/run/s0ixsleep-keepawake` (removed at reboot) holds it off for
@@ -213,6 +215,11 @@ capability change that adds capabilities (the ones on the way down to sleep are 
 shows enabled/batteries found/notifications sent, `battmsg=` how many WillPowerOn/HasPoweredOn/capability change
 messages arrived and `battcap=` the last capability change (from, to, flags); `debug.s0ix.batt_refresh=0` or the
 boot argument `s0ixbatt=0` turns it off.
+
+Some ECs also keep a wrong reading for many minutes (on the Galaxy Book3 Ultra more than 10, for example 0 mAh with
+the voltage of a full battery), and reading again does not help. `LOW_BATTERY_MV` keeps the battery guard from
+acting on such a reading, and `acpi/examples/samsung-galaxy-book3/SSDT-BATFIX.dsl` shows a `_BST` filter that
+keeps it off the screen.
 
 ### PCIe L1.2 in sleep
 

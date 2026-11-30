@@ -16,11 +16,18 @@ The tested machine. Galaxy Book2/Book3 models share most of this firmware; check
   - Needs three DSDT renames: method `\_SB.QPTS` to `XPTS` (`14 40 07 51505453 01` → `14 40 07 58505453 01`),
     `\_SB.QWAK` to `XWAK` (`14 43 1B 5157414B 01` → `14 43 1B 5857414B 01`) and `\_SB.GPTS` to `XGPT`
     (`14 42 05 47505453 01` → `14 42 05 58475054 01`). Check that each pattern appears once in your DSDT.
+- `SSDT-BATFIX.dsl` filters the wrong remaining capacity this EC sometimes reports after a wake or at boot (for
+  example 62 % → 39 % within an hour of sleep, or 0 mAh with the voltage of a full battery). Such a reading can stay
+  for more than 10 minutes. `_BST` keeps returning the last believable value until the reading comes back, changes
+  twice, the voltage drops below 14.4 V, or an hour has passed. Needs `BAT1._BST` renamed to `XBST`
+  (`14 48 14 5F 42 53 54 08` → `14 48 14 58 42 53 54 08`). In use here since 29 Nov 2026.
 - `s0ixsleep.conf`:
 
   ```
   # _Q51-_Q54 AC/battery, _Q57/_Q58/_Q5B, _Q60/_Q61/_Q65/_Q66 battery, _Q72-_Q76 thermal/fan/UCSI, _Q7C SCAI
   EC_IGNORE=51,52,53,54,57,58,5b,60,61,65,66,72,73,74,75,76,7c
+  # battery guard: ignore a low charge while the voltage is still that of a well charged battery (see SSDT-BATFIX)
+  LOW_BATTERY_MV=15300
   ```
 
   Power button `_Q50` and lid `_Q5E`/`_Q5F` still wake.
