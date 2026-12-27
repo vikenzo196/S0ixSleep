@@ -114,6 +114,8 @@ inline void spin(unsigned n) { for (unsigned k = 0; k < n; k++) __builtin_ia32_p
 
 constexpr uint32_t MsrPmEnable = 0x770, MsrHwpCapabilities = 0x771, MsrHwpRequest = 0x774;
 constexpr uint32_t MsrRaplPowerUnit = 0x606, MsrPkgEnergy = 0x611, MsrPp0Energy = 0x639;
+constexpr uint32_t MsrAmdRaplPowerUnit = 0xC0010299, MsrAmdCoreEnergy = 0xC001029A, MsrAmdPkgEnergy = 0xC001029B;
+constexpr uint32_t MsrAmdCStateBase = 0xC0010073;
 constexpr uint16_t Pm1PwrBtn = 1U << 8, Pm1Rtc = 1U << 10;
 constexpr unsigned MaxGpeBytes = 32;
 
@@ -125,6 +127,7 @@ struct AcpiTables : public IOACPIPlatformExpert {
 // ─── configuration (sysctl debug.s0ix.*) ────────────────────────────────────────────────────────
 int enabled = 0;        // 1 = replace the S3 entry with the s0ix wait
 int waitMode = 1;       // 2 = MWAIT + LAPIC timer, 1 = TPAUSE, 0 = PAUSE spin (all >= 1 with the HWP floor)
+int amdCstate = 0;      // AMD wait 2: 0 = HLT, 1 = MWAIT(0x00, 1), 2 = CC6 I/O read (amdCStateBase + 1)
 int periodMs = 50;      // wait 2: LAPIC timer period
 int safetySec = 0;      // wake by itself after N seconds (0 = never)
 int gtReset = 0;        // 1 = reset the Intel GT before returning (Gen12+, see README)
@@ -151,6 +154,10 @@ uint16_t pm1Sts = 0, pm1En = 0, gpe0Sts = 0, ecCmd = 0x66, ecData = 0x62;
 unsigned gpe0Bytes = 0;  // status bytes; the enable bytes follow them
 int ecGpe = -1, kbc = -1, waitPkg = -1, lps0 = -1;
 int intel = -1, hwpCap = 0;   // MSRs (RAPL energy, HWP) are read only on Intel family 6, HWP only with CPUID.06H:EAX[7]
+int amd = -1, tscDeadlineCap = 0;
+uint16_t amdCStateBase = 0;
+uint64_t apicTicksPerMs = 0;
+bool useTscDeadline = false;
 uint64_t tscPerMs = 0;
 IOMemoryMap *gtMap = nullptr;
 volatile uint8_t *gtMmio = nullptr;
@@ -289,6 +296,27 @@ bool ecIgnorable(uint32_t q) {
 uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 uint64_t le64(const uint8_t *p) { return le32(p) | ((uint64_t)le32(p + 4) << 32); }
 
+void probeResidency();
+
+void detectCpu() {
+	if (intel >= 0 && amd >= 0) return;
+	auto cpuid = [](uint32_t leaf, uint32_t r[4]) { r[0] = leaf; r[2] = 0; asm volatile("cpuid" : "+a"(r[0]), "=b"(r[1]), "+c"(r[2]), "=d"(r[3])); };
+	uint32_t r[4];
+	cpuid(0, r);
+	const uint32_t maxLeaf = r[0];
+	const bool genuine = r[1] == 0x756E6547 && r[3] == 0x49656E69 && r[2] == 0x6C65746E;   // "GenuineIntel"
+	const bool authenticAmd = r[1] == 0x68747541 && r[3] == 0x69746E65 && r[2] == 0x444D4163;   // "AuthenticAMD"
+	cpuid(1, r);
+	const uint32_t baseFamily = (r[0] >> 8) & 0xFU;
+	const uint32_t family = baseFamily + (baseFamily == 0xFU ? ((r[0] >> 20) & 0xFFU) : 0U);
+	intel = genuine && baseFamily == 6U;
+	amd = (authenticAmd && family >= 0x17U) ? 1 : 0;
+	tscDeadlineCap = (int)((r[2] >> 24) & 1U);
+	if (intel && maxLeaf >= 6) { cpuid(6, r); hwpCap = (r[0] >> 7) & 1; }
+	waitPkg = 0;
+	if (maxLeaf >= 7) { cpuid(7, r); waitPkg = (int)((r[2] >> 5) & 1); }
+}
+
 bool readPlatform() {
 	IOService *pe = IOService::getPlatform();
 	if (!pe || !pe->metaCast("IOACPIPlatformExpert")) return false;
@@ -330,6 +358,8 @@ bool readPlatform() {
 	}
 	if (ecGpe < 0 && ecdtGpe >= 0 && ecdtGpe < (int)(MaxGpeBytes * 8)) ecGpe = ecdtGpe;
 	kbc = inb(0x64) != 0xFF;   // no legacy keyboard controller: the port floats high
+	detectCpu();
+	probeResidency();
 	return true;
 }
 
@@ -348,24 +378,12 @@ void mapGt() {
 	it->release();
 }
 
-void probeResidency();
 void preparePmc();
 
 bool prepare() {
+	detectCpu();
 	if (!platformReady) platformReady = readPlatform();
 	if (!platformReady) return false;
-	if (intel < 0) {
-		auto cpuid = [](uint32_t leaf, uint32_t r[4]) { r[0] = leaf; r[2] = 0; asm volatile("cpuid" : "+a"(r[0]), "=b"(r[1]), "+c"(r[2]), "=d"(r[3])); };
-		uint32_t r[4];
-		cpuid(0, r);
-		const uint32_t maxLeaf = r[0];
-		const bool genuine = r[1] == 0x756E6547 && r[3] == 0x49656E69 && r[2] == 0x6C65746E;   // "GenuineIntel"
-		cpuid(1, r);
-		intel = genuine && ((r[0] >> 8) & 0xF) == 6;
-		if (intel && maxLeaf >= 6) { cpuid(6, r); hwpCap = (r[0] >> 7) & 1; }
-		waitPkg = 0;
-		if (maxLeaf >= 7) { cpuid(7, r); waitPkg = (int)((r[2] >> 5) & 1); }
-	}
 	if (!tscPerMs) {
 		const uint64_t n0 = mach_absolute_time(), t0 = rdtsc();
 		IODelay(20000);
@@ -876,7 +894,7 @@ constexpr uint32_t ResMsr[7] = {0x60D, 0x3F8, 0x3F9, 0x3FA, 0x630, 0x631, 0x632}
 uint32_t resOk = 0, resPm[7];   // bits 0-6 ResMsr, 7 core C7 residency 0x3FE, 8 platform energy 0x64D, 31 probed
 
 struct __attribute__((packed)) Idtr { uint16_t limit; uint64_t base; };
-struct ApicSave { Idtr idt; uint64_t base, deadline; uint32_t svr, lvt, tpr; };
+struct ApicSave { Idtr idt; uint64_t base, deadline; uint32_t svr, lvt, tpr, dcr, icr; };
 
 uint32_t apicRead(unsigned off) { return apicMmio ? apicMmio[off / 4] : (uint32_t)rdmsr(0x800 + off / 16); }
 void apicWrite(unsigned off, uint32_t v) { if (apicMmio) apicMmio[off / 4] = v; else wrmsr(0x800 + off / 16, v); }
@@ -898,6 +916,16 @@ void probeResidency() {
 		for (unsigned i = 0; i < 7; i++) if (rd(ResMsr[i], &lo, &hi) == 0) ok |= 1U << i;
 		if (rd(0x3FE, &lo, &hi) == 0) ok |= 1U << 7;
 		if (rd(0x64D, &lo, &hi) == 0) ok |= 1U << 8;   // MSR_PLATFORM_ENERGY_COUNTER (Psys), same units as RAPL
+	} else if (amd == 1) {
+		if (rd(MsrAmdRaplPowerUnit, &lo, &hi) == 0 && rd(MsrAmdPkgEnergy, &lo, &hi) == 0) ok |= 1U << 9;
+		if (rd(MsrAmdCoreEnergy, &lo, &hi) == 0) ok |= 1U << 11;
+		if (rd(MsrAmdCStateBase, &lo, &hi) == 0) {
+			const uint32_t base = lo & 0xFFFFU;
+			if (base != 0U && base < 0xFFFEU) {
+				amdCStateBase = (uint16_t)base;
+				ok |= 1U << 10;
+			}
+		}
 	}
 	resOk = ok;
 }
@@ -911,7 +939,13 @@ int prepareMwait() {
 	a = 6; c = 0;
 	asm volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
 	const bool arat = (a >> 2) & 1;   // APIC timer keeps running in deep C-states
-	if (!hasMwait || !hasDeadline || !arat) return ENOTSUP;
+	if (!arat) return ENOTSUP;
+	if (hasDeadline) {
+		if (!hasMwait) return ENOTSUP;
+		useTscDeadline = true;
+	} else {
+		useTscDeadline = false;
+	}
 	const uint64_t base = rdmsr(0x1B);
 	if (!(base & 0x800)) return ENXIO;
 	const bool x2 = (base & 0x400) != 0;
@@ -951,7 +985,9 @@ bool enterMwait(ApicSave &s) {
 	s.svr = apicRead(0xF0);
 	s.lvt = apicRead(0x320);
 	s.tpr = apicRead(0x80);
-	s.deadline = rdmsr(0x6E0);
+	s.dcr = apicRead(0x3E0);
+	s.icr = apicRead(0x380);
+	s.deadline = useTscDeadline ? rdmsr(0x6E0) : 0;
 	memcpy(idtCopy, reinterpret_cast<const void *>(s.idt.base), sizeof(idtCopy));
 	uint16_t cs;
 	asm volatile("mov %%cs, %0" : "=r"(cs));
@@ -961,19 +997,51 @@ bool enterMwait(ApicSave &s) {
 	asm volatile("lidt %0" : : "m"(ours) : "memory");
 	apicWrite(0xF0, (s.svr & ~0xFFU) | 0x100U | SpuriousVector);   // software enabled
 	apicWrite(0x80, 0xE0);                                          // only vectors >= 0xF0
-	apicWrite(0x320, (2U << 17) | TimerVector);                     // TSC deadline mode, unmasked
+	if (useTscDeadline) {
+		apicWrite(0x320, (2U << 17) | TimerVector);                 // TSC deadline mode, unmasked
+	} else {
+		apicWrite(0x3E0, 0x03U);                                    // divide by 16
+		if (apicTicksPerMs == 0 && tscPerMs > 0) {
+			apicWrite(0x320, 0x10000U | TimerVector);               // masked one-shot
+			apicWrite(0x380, 0xFFFFFFFFU);
+			const uint64_t calStart = rdtsc();
+			while (rdtsc() - calStart < tscPerMs * 2ULL) asm volatile("pause");
+			const uint32_t calCur = apicRead(0x390);
+			apicWrite(0x380, 0);
+			const uint32_t calDelta = 0xFFFFFFFFU - calCur;
+			apicTicksPerMs = calDelta >= 2U ? (calDelta / 2U) : 0;
+		}
+		if (apicTicksPerMs == 0) {
+			apicWrite(0x3E0, s.dcr);
+			apicWrite(0x320, s.lvt);
+			apicWrite(0x80, s.tpr);
+			apicWrite(0xF0, s.svr);
+			asm volatile("lidt %0" : : "m"(s.idt) : "memory");
+			if (rdmsr(0x1B) != s.base) wrmsr(0x1B, s.base);
+			mwaitFail = 3;
+			return false;
+		}
+		apicWrite(0x320, TimerVector);                              // unmasked one-shot
+	}
 	mwaitFail = 0;
 	return true;
 }
 
 void leaveMwait(const ApicSave &s) {
-	wrmsr(0x6E0, 0);
+	if (useTscDeadline) {
+		wrmsr(0x6E0, 0);
+	} else {
+		apicWrite(0x380, 0);
+		apicWrite(0x320, 0x10000U | TimerVector);
+	}
 	asm volatile("sti\n\tnop\n\tnop\n\tcli" : : : "memory");   // a deadline that fired after the last cli lands here
+	apicWrite(0x3E0, s.dcr);
 	apicWrite(0x320, s.lvt);
 	apicWrite(0x80, s.tpr);
 	apicWrite(0xF0, s.svr);
 	asm volatile("lidt %0" : : "m"(s.idt) : "memory");
-	if (s.deadline) wrmsr(0x6E0, s.deadline);
+	if (useTscDeadline && s.deadline) wrmsr(0x6E0, s.deadline);
+	else if (!useTscDeadline && s.icr) apicWrite(0x380, s.icr);
 	if (rdmsr(0x1B) != s.base) wrmsr(0x1B, s.base);
 }
 
@@ -1001,9 +1069,12 @@ void s0ixWait(void *) {
 	const int wait = waitMode;
 	const uint64_t tpms = tscPerMs, t0 = rdtsc();
 	const uint64_t safety = safetySec > 0 && tpms ? (uint64_t)safetySec * 1000ULL * tpms : 0;
-	const bool rapl = intel == 1;
-	const uint64_t e0 = rapl ? rdmsr(MsrPkgEnergy) & 0xFFFFFFFFULL : 0, c0 = rapl ? rdmsr(MsrPp0Energy) & 0xFFFFFFFFULL : 0;
-	const bool psys = rapl && (resOk & (1U << 8));
+	const bool intelRapl = intel == 1;
+	const bool amdRapl = amd == 1 && (resOk & (1U << 9));
+	const bool amdCoreRapl = amdRapl && (resOk & (1U << 11));
+	const uint64_t e0 = intelRapl ? rdmsr(MsrPkgEnergy) & 0xFFFFFFFFULL : (amdRapl ? rdmsr(MsrAmdPkgEnergy) & 0xFFFFFFFFULL : 0);
+	const uint64_t c0 = intelRapl ? rdmsr(MsrPp0Energy) & 0xFFFFFFFFULL : (amdCoreRapl ? rdmsr(MsrAmdCoreEnergy) & 0xFFFFFFFFULL : 0);
+	const bool psys = intelRapl && (resOk & (1U << 8));
 	const uint64_t s0 = psys ? rdmsr(0x64D) & 0xFFFFFFFFULL : 0;
 	uint64_t hwp = 0;
 	bool hwpSet = false;
@@ -1073,9 +1144,11 @@ void s0ixWait(void *) {
 				if ((int)gpe == ecGpe && rise == (1U << (gpe & 7)) && !(kbc == 1 && (inb(0x64) & 1))) {
 					const uint32_t q = ecQuery();
 					ecLast[3] = ecLast[2]; ecLast[2] = ecLast[1]; ecLast[1] = ecLast[0]; ecLast[0] = q;
-					if (ecIgnorable(q)) {
+					const bool spuriousEc = (q == 0x100 && (mapAny(ecWake) || mapAny(ecIgnore)));
+					if (ecIgnorable(q) || spuriousEc) {
 						ecIgnored++;
-						replayMap[q >> 5] |= 1U << (q & 31);
+						if (!spuriousEc) replayMap[q >> 5] |= 1U << (q & 31);
+						spin(200);
 						outb(port(gpe0Sts, i), rise);   // clear this GPE only
 						snap[i] = g & (uint8_t)~rise;
 						if (inb(ecCmd) & 0x20) ecMore = true;   // more events queued: do not wait a long period for each
@@ -1097,12 +1170,39 @@ void s0ixWait(void *) {
 			if (reason) break;
 			// With long waits, a period right after an ignorable EC event that left more events queued is the short one, so
 			// the queue drains at the normal pace and a real wake event behind it is not delayed by long_ms per event.
-			uint64_t deadline = rdtsc() + (ecMore ? tpms * (uint64_t)periodMs : mwPeriod);
+			if (useTscDeadline) {
+				uint64_t deadline = rdtsc() + (ecMore ? tpms * (uint64_t)periodMs : mwPeriod);
+				if (longOn && safety && deadline > t0 + safety) deadline = t0 + safety;
+				wrmsr(0x6E0, deadline);
+			} else {
+				uint64_t waitMs = ecMore ? (uint64_t)periodMs : (uint64_t)(longOn ? longMs : periodMs);
+				if (longOn && safety) {
+					const uint64_t elapsed = rdtsc() - t0;
+					if (elapsed >= safety) { reason = 3; break; }
+					const uint64_t remMs = (safety - elapsed) / tpms;
+					if (waitMs > remMs) waitMs = remMs ? remMs : 1ULL;
+				}
+				uint64_t ticks = apicTicksPerMs * waitMs;
+				if (ticks == 0) ticks = 1;
+				if (ticks > 0xFFFFFFFEULL) ticks = 0xFFFFFFFEULL;
+				apicWrite(0x380, (uint32_t)ticks);
+			}
 			ecMore = false;
-			if (longOn && safety && deadline > t0 + safety) deadline = t0 + safety;
-			wrmsr(0x6E0, deadline);
-			asm volatile(".byte 0x0f, 0x01, 0xc8" : : "a"(monitorLine), "c"(0U), "d"(0U) : "memory");   // MONITOR
-			asm volatile("sti\n\t.byte 0x0f, 0x01, 0xc9\n\tcli" : : "a"(0x60U), "c"(1U) : "memory");   // MWAIT C10
+			if (amd == 1) {
+				if (amdCstate == 2 && amdCStateBase != 0) {
+					asm volatile("sti" : : : "memory");
+					(void)inb((uint16_t)(amdCStateBase + 1U));
+					asm volatile("cli" : : : "memory");
+				} else if (amdCstate == 1) {
+					asm volatile(".byte 0x0f, 0x01, 0xc8" : : "a"(monitorLine), "c"(0U), "d"(0U) : "memory");   // MONITOR
+					asm volatile("sti\n\t.byte 0x0f, 0x01, 0xc9\n\tcli" : : "a"(0x00U), "c"(1U) : "memory");   // MWAIT C1
+				} else {
+					asm volatile("sti\n\thlt\n\tcli" : : : "memory");
+				}
+			} else {
+				asm volatile(".byte 0x0f, 0x01, 0xc8" : : "a"(monitorLine), "c"(0U), "d"(0U) : "memory");   // MONITOR
+				asm volatile("sti\n\t.byte 0x0f, 0x01, 0xc9\n\tcli" : : "a"(0x60U), "c"(1U) : "memory");   // MWAIT C10
+			}
 			if (lpmOn) {   // first thing after C10 (the package is already awake again: see the note at lpmSample)
 				for (unsigned k = 0; k < LpmRegs; k++) {
 					const uint32_t v = pmcMmio[LpmOff[k] / 4];
@@ -1138,14 +1238,21 @@ void s0ixWait(void *) {
 	{
 		const uint64_t t1 = rdtsc(), ms = tpms ? (t1 - t0) / tpms : 0;
 		lastMs = ms;
-		if (rapl && ms) {
+		if (intelRapl && ms) {
 			const uint64_t e1 = rdmsr(MsrPkgEnergy) & 0xFFFFFFFFULL, c1 = rdmsr(MsrPp0Energy) & 0xFFFFFFFFULL;
 			const uint32_t esu = (uint32_t)(rdmsr(MsrRaplPowerUnit) >> 8) & 0x1F;
 			// mW = (counts / 2^esu J) / (ms / 1000 s) * 1000
 			lastPkgMw = (((e1 - e0) & 0xFFFFFFFFULL) * 1000000ULL >> esu) / ms;
 			lastPsysMw = psys ? ((((rdmsr(0x64D) & 0xFFFFFFFFULL) - s0) & 0xFFFFFFFFULL) * 1000000ULL >> esu) / ms : 0;
 			lastCoreMw = (((c1 - c0) & 0xFFFFFFFFULL) * 1000000ULL >> esu) / ms;
-		} else lastPkgMw = lastCoreMw = 0;
+		} else if (amdRapl && ms) {
+			const uint64_t e1 = rdmsr(MsrAmdPkgEnergy) & 0xFFFFFFFFULL;
+			const uint64_t c1 = amdCoreRapl ? rdmsr(MsrAmdCoreEnergy) & 0xFFFFFFFFULL : 0;
+			const uint32_t esu = (uint32_t)(rdmsr(MsrAmdRaplPowerUnit) >> 8) & 0x1F;
+			lastPkgMw = (((e1 - e0) & 0xFFFFFFFFULL) * 1000000ULL >> esu) / ms;
+			lastPsysMw = 0;
+			lastCoreMw = amdCoreRapl ? ((((c1 - c0) & 0xFFFFFFFFULL) * 1000000ULL >> esu) / ms) : 0;
+		} else lastPkgMw = lastCoreMw = lastPsysMw = 0;
 	}
 	if (reason == 1) outw(pm1Sts, Pm1PwrBtn);
 	cfgwRestore();
@@ -1254,7 +1361,7 @@ void idleWaitRun() {
 	// XNU's halt follows and ends only with an interrupt: make one pending now (the kernel's timer vector, as it
 	// programmed the APIC; its handler finds nothing due and re-arms the next deadline).
 	const uint32_t lvt = mwaitReady ? apicRead(0x320) : 2U << 17, v = lvt & 0xFF;   // APIC mode known only with wait 2
-	if (!(lvt & 0x10000U) && ((lvt >> 17) & 3) == 2) wrmsr(0x6E0, rdtsc() + 1000);
+	if (useTscDeadline && !(lvt & 0x10000U) && ((lvt >> 17) & 3) == 2) wrmsr(0x6E0, rdtsc() + 1000);
 	else if (v >= 0x20) { if (apicMmio) apicMmio[0x300 / 4] = (1U << 18) | v; else wrmsr(0x83F, v); }   // self IPI
 	idleLvt = lvt;
 }
@@ -1281,8 +1388,9 @@ void idlePrep() {
 		}
 	}
 	idleRapl = intel == 1;
-	idleE0 = idleRapl ? rdmsr(MsrPkgEnergy) & 0xFFFFFFFFULL : 0;
-	idleC0 = idleRapl ? rdmsr(MsrPp0Energy) & 0xFFFFFFFFULL : 0;
+	const bool idleAmdRapl = amd == 1 && (resOk & (1U << 9));
+	idleE0 = idleRapl ? rdmsr(MsrPkgEnergy) & 0xFFFFFFFFULL : (idleAmdRapl ? rdmsr(MsrAmdPkgEnergy) & 0xFFFFFFFFULL : 0);
+	idleC0 = idleRapl ? rdmsr(MsrPp0Energy) & 0xFFFFFFFFULL : ((idleAmdRapl && (resOk & (1U << 11))) ? rdmsr(MsrAmdCoreEnergy) & 0xFFFFFFFFULL : 0);
 	idlePsys = idleRapl && (resOk & (1U << 8));
 	idleS0 = idlePsys ? rdmsr(0x64D) & 0xFFFFFFFFULL : 0;
 	idleRok = resOk;
@@ -1303,7 +1411,10 @@ void idlePrep() {
 			for (unsigned i = 0; i < 8 && !pending; i++) pending = apicRead(0x200 + 0x10 * i) != 0;   // IRR
 			if (pending) break;
 			asm volatile(".byte 0x0f, 0x01, 0xc8" : : "a"(monitorLine), "c"(0U), "d"(0U) : "memory");   // MONITOR
-			asm volatile(".byte 0x0f, 0x01, 0xc9" : : "a"(0x60U), "c"(1U) : "memory");   // MWAIT C10, interrupts break (IF=0)
+			if (amd == 1)
+				asm volatile(".byte 0x0f, 0x01, 0xc9" : : "a"(0x00U), "c"(1U) : "memory");   // MWAIT C1, interrupts break (IF=0)
+			else
+				asm volatile(".byte 0x0f, 0x01, 0xc9" : : "a"(0x60U), "c"(1U) : "memory");   // MWAIT C10, interrupts break (IF=0)
 			n++;
 		}
 		lastLoops = n;
@@ -1363,6 +1474,14 @@ void idleActive() {
 		lastPkgMw = (((e1 - idleE0) & 0xFFFFFFFFULL) * 1000000ULL >> esu) / ms;
 		lastPsysMw = idlePsys ? ((((rdmsr(0x64D) & 0xFFFFFFFFULL) - idleS0) & 0xFFFFFFFFULL) * 1000000ULL >> esu) / ms : 0;
 		lastCoreMw = (((c1 - idleC0) & 0xFFFFFFFFULL) * 1000000ULL >> esu) / ms;
+	} else if (amd == 1 && (idleRok & (1U << 9)) && ms) {
+		const uint64_t e1 = rdmsr(MsrAmdPkgEnergy) & 0xFFFFFFFFULL;
+		const bool hasCore = (idleRok & (1U << 11)) != 0;
+		const uint64_t c1 = hasCore ? rdmsr(MsrAmdCoreEnergy) & 0xFFFFFFFFULL : 0;
+		const uint32_t esu = (uint32_t)(rdmsr(MsrAmdRaplPowerUnit) >> 8) & 0x1F;
+		lastPkgMw = (((e1 - idleE0) & 0xFFFFFFFFULL) * 1000000ULL >> esu) / ms;
+		lastPsysMw = 0;
+		lastCoreMw = hasCore ? ((((c1 - idleC0) & 0xFFFFFFFFULL) * 1000000ULL >> esu) / ms) : 0;
 	} else lastPkgMw = lastCoreMw = lastPsysMw = 0;
 	// What ended the halt: the status bits are still set here (ACPI clears them once interrupts are back on).
 	const unsigned nb = gpe0Bytes;
@@ -1730,6 +1849,7 @@ int pitHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	if (value) pitHalt();
 	return 0;
 }
+int amdCstateHandler(struct sysctl_oid *o, void *, int, struct sysctl_req *r) { return intHandler(o, &amdCstate, 0, 2, r); }
 int periodHandler(struct sysctl_oid *o, void *, int, struct sysctl_req *r) { return intHandler(o, &periodMs, 5, 1000, r); }
 int replayHandler(struct sysctl_oid *o, void *, int, struct sysctl_req *r) { return intHandler(o, &ecReplay, 0, 1, r); }
 int pmcDiagHandler(struct sysctl_oid *o, void *, int, struct sysctl_req *r) {
@@ -2116,6 +2236,8 @@ int idleWaitHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req
 }
 
 int statHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	detectCpu();
+	probeResidency();
 	char en[2 * MaxGpeBytes + 1];
 	size_t u = 0;
 	en[0] = '\0';
@@ -2132,7 +2254,7 @@ int statHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 		" sleeps=%u reason=0x%x loops=%llu ms=%llu pkg_mw=%llu core_mw=%llu psys_mw=%llu hwp=0x%llx gpe_en=%s"
 		" ec_ign=%u ec_q=%x,%x,%x,%x userwake=%u gt=%d/0x%x hooks=%u/%u"
 		" mwait=%u period_ms=%d timer_irqs=%u core_c7_ms=%llu apic_found=0x%llx mwait_fail=%u"
-		 " pc=2:%u,3:%u,6:%u,7:%u,8:%u,9:%u,10:%u res_ok=0x%x ec_replay=%d replayed=%u/%u wake_gpe=%s gpe_sts=%s>%s lid_ec=%s lid=%d>%d/%u batt=%d/%u/%u battmsg=%u/%u/%u battcap=%06x quiet=%d/%u hpet=%d/%u/0x%x cfgw=%u/%u l12=%u/%u/%u l12_awake=%d/%u ish=%d/%u/%u/0x%x pit=%d/%u/0x%x>0x%x/0x%x idle=%u/%u/%u/0x%x/0x%x/%d/%u/0x%x idle_off=%d/%u/0x%x idle_ec=%d rtc_bc=0x%x/0x%x idle_route=%d/%u idle_cb=%d idle_pg=%08x/%08x,%08x/%08x,%08x/%08x,%08x/%08x idle_fn=0x%llx",
+		 " pc=2:%u,3:%u,6:%u,7:%u,8:%u,9:%u,10:%u res_ok=0x%x ec_replay=%d replayed=%u/%u wake_gpe=%s gpe_sts=%s>%s lid_ec=%s lid=%d>%d/%u batt=%d/%u/%u battmsg=%u/%u/%u battcap=%06x quiet=%d/%u hpet=%d/%u/0x%x cfgw=%u/%u l12=%u/%u/%u l12_awake=%d/%u ish=%d/%u/%u/0x%x pit=%d/%u/0x%x>0x%x/0x%x idle=%u/%u/%u/0x%x/0x%x/%d/%u/0x%x idle_off=%d/%u/0x%x idle_ec=%d rtc_bc=0x%x/0x%x idle_route=%d/%u idle_cb=%d idle_pg=%08x/%08x,%08x/%08x,%08x/%08x,%08x/%08x idle_fn=0x%llx amd=%d tsc_dl=%d apic_ms=%llu amd_cs=%d cc6_port=0x%x",
 		route, enabled, platformReady, lps0, pm1Sts, gpe0Sts, gpe0Bytes, ecCmd, ecData, ecGpe, kbc, intel, hwpCap, waitPkg, tscPerMs,
 		shared.sleeps, lastReason, lastLoops, lastMs, lastPkgMw, lastCoreMw, lastPsysMw, lastHwp, en,
 		ecIgnored, ecLast[0], ecLast[1], ecLast[2], ecLast[3], userWakes, gtReset, gtResult, hookCount, hookCalls,
@@ -2141,7 +2263,8 @@ int statHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 		wakeGpeText[0] ? wakeGpeText : "-", s0, s1, lidText, lidEntry, lidLast, lidErrors, battRefresh, batteryCount, battNotifies, battMsg[0], battMsg[1], battMsg[2], battCap, darkQuiet, quietRuns, hpetFixOn, hpetFixes, hpetGen, cfgwCount, cfgwApplied, l12Count, l12Applied, l12Skipped, l12Awake, l12AwakeRuns, ishWake, ishRuns, ishOk, ishLast, pitStop, pitStops, pitStatusBefore, pitStatusAfter, pitStatus(),
 		idleType, idleQuiesces, idleSleeps, idlePm1EnHalt, idlePm1StsWake, idleWait, idleWaitUsed, idleLvt,
 		idleOff, idleOffs, idleOffFail, idleEcWake, idleRtcB, idleRtcC, orgAcpiIdle ? 1 : 0, idleRouted, idleCb,
-		idlePg[0], idlePg[1], idlePg[2], idlePg[3], idlePg[4], idlePg[5], idlePg[6], idlePg[7], reinterpret_cast<uint64_t>(idleOrgFunc));
+		idlePg[0], idlePg[1], idlePg[2], idlePg[3], idlePg[4], idlePg[5], idlePg[6], idlePg[7], reinterpret_cast<uint64_t>(idleOrgFunc),
+		amd, tscDeadlineCap, apicTicksPerMs, amdCstate, amdCStateBase);
 	return sysctl_handle_string(oidp, statText, sizeof(statText), req);
 }
 
@@ -2184,7 +2307,8 @@ IOReturn S0ixSleepIdle::callPlatformFunction(const OSSymbol *functionName, bool 
 
 SYSCTL_NODE(_debug, OID_AUTO, s0ix, CTLFLAG_RW, 0, "S0ixSleep");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, enable, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, enableHandler, "I", "1 = sleep in s0ix instead of S3");
-SYSCTL_PROC(_debug_s0ix, OID_AUTO, wait, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, waitHandler, "I", "0 spin, 1 TPAUSE, 2 MWAIT + APIC timer");
+SYSCTL_PROC(_debug_s0ix, OID_AUTO, wait, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, waitHandler, "I", "0 spin, 1 TPAUSE, 2 MWAIT/HLT + LAPIC timer");
+SYSCTL_PROC(_debug_s0ix, OID_AUTO, amd_cstate, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, amdCstateHandler, "I", "AMD wait 2: 0 HLT, 1 MWAIT C1, 2 CC6 I/O read");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, period, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, periodHandler, "I", "wait 2: APIC timer period (ms)");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, ec_replay, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, replayHandler, "I", "1 = run consumed EC events' _Qxx after wake");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, pmc_diag, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, pmcDiagHandler, "I", "1 = PCH PMC snapshots around sleep");
@@ -2275,6 +2399,7 @@ void S0ix::install(KernelPatcher &patcher) {
 	sysctl_register_oid(&sysctl__debug_s0ix);
 	sysctl_register_oid(&sysctl__debug_s0ix_enable);
 	sysctl_register_oid(&sysctl__debug_s0ix_wait);
+	sysctl_register_oid(&sysctl__debug_s0ix_amd_cstate);
 	sysctl_register_oid(&sysctl__debug_s0ix_period);
 	sysctl_register_oid(&sysctl__debug_s0ix_ec_replay);
 	sysctl_register_oid(&sysctl__debug_s0ix_pmc_diag);
