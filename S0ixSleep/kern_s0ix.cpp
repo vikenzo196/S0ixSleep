@@ -595,6 +595,22 @@ volatile uint32_t *mapDword(uint64_t phys, IOMemoryMap **out) {
 	return reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress() + (phys & 0xFFC));
 }
 
+// Opt-in PCI PM D3hot during sleep (debug.s0ix.d3): puts listed bb:dd.f devices into D3hot before l12Apply()
+// and restores them to their prior D-state (default D0) after l12Restore() with a 10 ms recovery delay.
+// Always registered (safe: only touches PMCSR power-state bits 1:0, no raw physical memory access).
+constexpr unsigned D3Max = 8;
+struct D3Dev {
+	uint16_t bdf, pmCap;
+	volatile uint8_t *cfg;
+	IOMemoryMap *map;
+	uint16_t savedPmcsr;
+	bool active;
+};
+D3Dev d3Devs[D3Max];
+unsigned d3Count = 0;
+uint32_t d3Applied = 0, d3Skipped = 0;
+char d3Text[96] = "";
+
 // PCI-PM L1.2 in sleep (debug.s0ix.l12, SLEEP_L12 in s0ixsleep.conf). A PCIe link whose downstream device sits in D3hot
 // during the sleep stays in L1 with its reference clock request asserted unless L1 PM Substates are enabled, and an
 // active clock request on a CPU root port keeps the package out of PC6 and deeper (on the tested machine the NVMe link
@@ -702,6 +718,46 @@ void l12Restore() {
 		*d2 = l.saved[3]; *p2 = l.saved[1];
 		l.active = false;
 	}
+}
+
+int d3Prepare(uint64_t ecam, uint16_t bdf, D3Dev &d) {
+	d = {};
+	d.bdf = bdf;
+	if (!(d.cfg = ecamMap(ecam, bdf, &d.map))) return ENOENT;
+	if (rd32(d.cfg, 0) == 0xFFFFFFFFU) return ENODEV;
+	d.pmCap = findCap(d.cfg, 0x01);
+	if (!d.pmCap) return ENOTSUP;
+	return 0;
+}
+void d3Apply() {
+	for (unsigned i = 0; i < d3Count; i++) {
+		D3Dev &d = d3Devs[i];
+		d.active = false;
+		if (!d.cfg || rd32(d.cfg, 0) == 0xFFFFFFFFU) { d3Skipped++; continue; }
+		volatile uint16_t *pmcsr = reinterpret_cast<volatile uint16_t *>(d.cfg + d.pmCap + 4);
+		const uint16_t v = *pmcsr;
+		if ((v & 3U) == 3U) { d3Skipped++; continue; }   // already in D3hot/D3
+		d.savedPmcsr = v;
+		*pmcsr = static_cast<uint16_t>((v & ~3U) | 3U);
+		(void)*pmcsr;
+		d.active = true;
+		d3Applied++;
+	}
+}
+void d3Restore() {
+	bool any = false;
+	for (unsigned i = d3Count; i-- > 0;) {
+		D3Dev &d = d3Devs[i];
+		if (!d.active) continue;
+		if (d.cfg && rd32(d.cfg, 0) != 0xFFFFFFFFU) {
+			volatile uint16_t *pmcsr = reinterpret_cast<volatile uint16_t *>(d.cfg + d.pmCap + 4);
+			*pmcsr = static_cast<uint16_t>((*pmcsr & ~3U) | (d.savedPmcsr & 3U));
+			(void)*pmcsr;
+			any = true;
+		}
+		d.active = false;
+	}
+	if (any) IODelay(10000);   // 10 ms D3hot -> D0 recovery delay
 }
 
 // ASPM L1.2 while awake (AWAKE_L12 / debug.s0ix.l12_awake) on the SLEEP_L12 links, with the order Linux uses in
@@ -1049,6 +1105,7 @@ void leaveMwait(const ApicSave &s) {
 void s0ixWait(void *) {
 	if (hpetFixOn) hpetFix();
 	runHooks(S0ixHookEnter, 0);
+	d3Apply();
 	l12Apply();
 	cfgwApply();
 	if (pciDiag && pciCount) { pciSnapshot(pciSleep); pciSnaps++; }
@@ -1257,6 +1314,7 @@ void s0ixWait(void *) {
 	if (reason == 1) outw(pm1Sts, Pm1PwrBtn);
 	cfgwRestore();
 	l12Restore();
+	d3Restore();
 	if (gtReset && gtMmio) resetGt();   // legacy option; graphics kexts should do this from a hook
 	runHooks(S0ixHookExit, reason);
 	lastReason = reason;
@@ -1370,6 +1428,7 @@ void idleWaitRun() {
 void idlePrep() {
 	if (hpetFixOn) hpetFix();
 	runHooks(S0ixHookEnter, 0);
+	d3Apply();
 	l12Apply();
 	cfgwApply();
 	if (pciDiag && pciCount) { pciSnapshot(pciSleep); pciSnaps++; }
@@ -1502,6 +1561,7 @@ void idleActive() {
 	}
 	cfgwRestore();
 	l12Restore();
+	d3Restore();
 	runHooks(S0ixHookExit, reason);
 	lastReason = reason;
 	if (idleWaitUsed != 2) lastLoops = 0;
@@ -1824,6 +1884,46 @@ int l12Handler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	const int error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
 	if (error || !req->newptr) return error;
 	return l12Set(buf);
+}
+int d3Set(const char *text) {
+	if (__atomic_load_n(&shared.sleeping, __ATOMIC_ACQUIRE)) return EBUSY;
+	uint64_t ecam = 0;
+	if (OSNumber *n = OSDynamicCast(OSNumber, IOService::getPlatform() ? IOService::getPlatform()->getProperty("acpi-mmcfg-seg0") : nullptr))
+		ecam = n->unsigned64BitValue();
+	if (*text && (!ecam || (ecam & 0xFFFFF))) return ENODEV;
+	D3Dev parsed[D3Max];
+	unsigned count = 0;
+	int err = 0;
+	for (const char *p = text; *p && !err;) {
+		while (*p == ' ' || *p == ',') p++;
+		if (!*p) break;
+		if (count >= D3Max) { err = E2BIG; break; }
+		const uint64_t bus = hexField64(p, ":"); if (*p != ':') { err = EINVAL; break; } p++;
+		const uint64_t dev = hexField64(p, "."); if (*p != '.') { err = EINVAL; break; } p++;
+		const uint64_t fn = hexField64(p, ", ");
+		if (bus > 0xFF || dev > 0x1F || fn > 7) { err = EINVAL; break; }
+		err = d3Prepare(ecam, (uint16_t)((bus << 8) | (dev << 3) | fn), parsed[count]);
+		if (err) { if (parsed[count].map) parsed[count].map->release(); }
+		else count++;
+		if (*p == ',') p++;
+	}
+	if (err) { for (unsigned j = 0; j < count; j++) if (parsed[j].map) parsed[j].map->release(); return err; }
+	D3Dev old[D3Max];
+	const unsigned oldCount = d3Count;
+	for (unsigned i = 0; i < oldCount; i++) old[i] = d3Devs[i];
+	d3Count = 0;
+	for (unsigned i = 0; i < count; i++) d3Devs[i] = parsed[i];
+	d3Count = count;
+	for (unsigned i = 0; i < oldCount; i++) if (old[i].map) old[i].map->release();
+	strlcpy(d3Text, text, sizeof(d3Text));
+	return 0;
+}
+int d3Handler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	char buf[sizeof(d3Text)];
+	strlcpy(buf, d3Text, sizeof(buf));
+	const int error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (error || !req->newptr) return error;
+	return d3Set(buf);
 }
 int ishHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	int value = ishWake;
@@ -2319,6 +2419,7 @@ SYSCTL_PROC(_debug_s0ix, OID_AUTO, pit, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, pi
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, ish, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, ishHandler, "I", "1 = bring the ISH firmware up (reset handshake) now and after each wake");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, l12_awake, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, l12AwakeHandler, "I", "1 = ASPM L1.2 also while awake on the l12 links");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, l12, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, l12Handler, "A", "root ports whose link goes to PCI-PM L1.2 in sleep: bb:dd.f,... (hex)");
+SYSCTL_PROC(_debug_s0ix, OID_AUTO, d3, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, d3Handler, "A", "devices placed into PCI D3hot during sleep: bb:dd.f,... (hex)");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, cfgr, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, cfgrHandler, "A", "cfgw entries: values before, at the start and at the end of the last wait");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, mmio, CTLTYPE_STRING | CTLFLAG_RW, nullptr, 0, mmioHandler, "A", "physical dword: ADDR selects, ADDR=value/mask writes now (hex)");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, pci, CTLTYPE_STRING | CTLFLAG_RD, nullptr, 0, pciHandler, "A", "PCI D-state, ASPM, LTR enable and L1 substates (sleep/live)");
@@ -2408,6 +2509,7 @@ void S0ix::install(KernelPatcher &patcher) {
 	sysctl_register_oid(&sysctl__debug_s0ix_pci);
 	sysctl_register_oid(&sysctl__debug_s0ix_l12);
 	sysctl_register_oid(&sysctl__debug_s0ix_l12_awake);
+	sysctl_register_oid(&sysctl__debug_s0ix_d3);
 	// Register access tools for experiments (physical memory and PCI config writes, the 8254 and the ISH handshake):
 	// only with the boot argument -s0ixdebug, since they give root raw access to physical memory.
 	if (checkKernelArgument("-s0ixdebug")) {
