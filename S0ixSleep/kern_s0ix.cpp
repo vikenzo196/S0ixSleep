@@ -760,6 +760,108 @@ void d3Restore() {
 	if (any) IODelay(10000);   // 10 ms D3hot -> D0 recovery delay
 }
 
+// AMD PMC SMU OS_HINT for S0i3 (debug.s0ix.amd_pmc, opt-in default 0).
+// Constants from Linux drivers/platform/x86/amd/pmc/pmc.{c,h} & arch/x86/kernel/amd_node.c.
+constexpr uint32_t AmdSmnIndex = 0x60U, AmdSmnData = 0x64U;
+constexpr uint32_t AmdPmcBaseAddrLo = 0x13B102E8U, AmdPmcBaseAddrHi = 0x13B102ECU;
+constexpr uint64_t AmdPmcBaseOffset = 0x10000ULL;
+constexpr uint32_t AmdPmcMapSize = 0x1000U;
+constexpr unsigned AmdPmcRegMsg = 0x538U / 4U, AmdPmcRegRsp = 0x980U / 4U, AmdPmcRegArg = 0x9BCU / 4U;
+constexpr uint32_t AmdPmcScratchCzn = 0x94U, AmdPmcScratchYc = 0xD14U;
+constexpr uint8_t AmdSmuMsgGetVersion = 0x02U, AmdSmuMsgOsHintRn = 0x03U;
+constexpr uint32_t AmdPmcResultOk = 0x01U;
+
+int amdPmcOn = 0;
+IOMemoryMap *amdPmcMap = nullptr;
+volatile uint32_t *amdPmcMmio = nullptr;
+uint32_t amdPmcScratchOff = AmdPmcScratchYc;
+uint32_t amdPmcVer = 0, amdPmcEnterRsp = 0, amdPmcExitRsp = 0, amdPmcIdleEnter = 0, amdPmcIdleExit = 0;
+
+uint32_t amdPmcSendCmd(uint32_t arg, uint8_t msg, uint32_t *outData) {
+	if (!amdPmcMmio) return 0xFF00U;
+	// Uses IODelay (never IOSleep) because s0ixWait runs with interrupts disabled (IF=0).
+	uint32_t rsp = 0;
+	for (unsigned i = 0; i < 2000U; i++) {
+		rsp = amdPmcMmio[AmdPmcRegRsp];
+		if (rsp != 0U) break;
+		IODelay(50);
+	}
+	if (rsp == 0U) return 0xFF01U;   // SMU busy timeout
+	amdPmcMmio[AmdPmcRegRsp] = 0U;
+	amdPmcMmio[AmdPmcRegArg] = arg;
+	amdPmcMmio[AmdPmcRegMsg] = msg;
+	rsp = 0U;
+	for (unsigned i = 0; i < 4000U; i++) {
+		rsp = amdPmcMmio[AmdPmcRegRsp];
+		if (rsp != 0U) break;
+		IODelay(50);
+	}
+	if (rsp == 0U) return 0xFF02U;   // SMU reply timeout
+	if (rsp == AmdPmcResultOk && outData) {
+		IODelay(2000);
+		*outData = amdPmcMmio[AmdPmcRegArg];
+	}
+	return rsp;
+}
+
+int amdPmcPrepare() {
+	if (amdPmcMmio) return 0;
+	uint64_t ecam = 0;
+	if (OSNumber *n = OSDynamicCast(OSNumber, IOService::getPlatform() ? IOService::getPlatform()->getProperty("acpi-mmcfg-seg0") : nullptr))
+		ecam = n->unsigned64BitValue();
+	if (!ecam || (ecam & 0xFFFFFU)) return ENODEV;
+	IOMemoryMap *rcMap = nullptr;
+	volatile uint8_t *rcCfg = ecamMap(ecam, 0, &rcMap);
+	if (!rcCfg) return ENOENT;
+	const uint32_t id = rd32(rcCfg, 0);
+	const uint16_t vid = (uint16_t)(id & 0xFFFFU), did = (uint16_t)(id >> 16);
+	if (vid != 0x1022U || (did != 0x14B5U && did != 0x1630U && did != 0x14E8U)) {
+		rcMap->release();
+		return ENOTSUP;
+	}
+	auto smnRead = [&](uint32_t addr) -> uint32_t {
+		volatile uint32_t *idx = reinterpret_cast<volatile uint32_t *>(rcCfg + AmdSmnIndex);
+		volatile uint32_t *data = reinterpret_cast<volatile uint32_t *>(rcCfg + AmdSmnData);
+		*idx = addr;
+		(void)*idx;
+		return *data;
+	};
+	const uint32_t lo = smnRead(AmdPmcBaseAddrLo);
+	const uint32_t hi = smnRead(AmdPmcBaseAddrHi);
+	rcMap->release();
+	const uint64_t baseAddr = ((uint64_t)(hi & 0xFFFFU) << 32) | (lo & 0xFFF00000U);
+	if (baseAddr == 0ULL || baseAddr == 0x0000FFFFFFF00000ULL) return ENODEV;
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(baseAddr + AmdPmcBaseOffset, AmdPmcMapSize, kIODirectionInOut);
+	IOMemoryMap *m = md ? md->map(kIOMapInhibitCache) : nullptr;
+	if (md) md->release();
+	if (!m || !m->getVirtualAddress()) { if (m) m->release(); return ENOMEM; }
+	amdPmcMap = m;
+	amdPmcMmio = reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress());
+	amdPmcScratchOff = (did == 0x1630U) ? AmdPmcScratchCzn : AmdPmcScratchYc;
+	uint32_t ver = 0;
+	const uint32_t rsp = amdPmcSendCmd(0U, AmdSmuMsgGetVersion, &ver);
+	if (rsp != AmdPmcResultOk) {
+		amdPmcMmio = nullptr;
+		amdPmcMap->release();
+		amdPmcMap = nullptr;
+		return EIO;
+	}
+	amdPmcVer = ver;
+	return 0;
+}
+
+void amdPmcEnter() {
+	if (!amdPmcOn || !amdPmcMmio) return;
+	amdPmcIdleEnter = amdPmcMmio[amdPmcScratchOff / 4U];
+	amdPmcEnterRsp = amdPmcSendCmd(1U, AmdSmuMsgOsHintRn, nullptr);
+}
+
+void amdPmcExit() {
+	if (!amdPmcOn || !amdPmcMmio) return;
+	amdPmcIdleExit = amdPmcMmio[amdPmcScratchOff / 4U];
+	amdPmcExitRsp = amdPmcSendCmd(0U, AmdSmuMsgOsHintRn, nullptr);
+}
+
 // ASPM L1.2 while awake (AWAKE_L12 / debug.s0ix.l12_awake) on the SLEEP_L12 links, with the order Linux uses in
 // pcie_config_aspm_link: ASPM L1 off on both ends (device first), timing and thresholds, L1.2 enables (ASPM and PCI-PM,
 // port first), ASPM L1 back on (port first). Programmed again after each wake if the registers came back without it.
@@ -1109,6 +1211,7 @@ void s0ixWait(void *) {
 	l12Apply();
 	cfgwApply();
 	if (pciDiag && pciCount) { pciSnapshot(pciSleep); pciSnaps++; }
+	amdPmcEnter();
 	uint8_t snap[MaxGpeBytes], extra[MaxGpeBytes];
 	const unsigned nb = gpe0Bytes;
 	// Only GPEs the OS armed for wake (GPE0 enable) may end the wait, plus the extra wake GPEs.
@@ -1312,6 +1415,7 @@ void s0ixWait(void *) {
 		} else lastPkgMw = lastCoreMw = lastPsysMw = 0;
 	}
 	if (reason == 1) outw(pm1Sts, Pm1PwrBtn);
+	amdPmcExit();
 	cfgwRestore();
 	l12Restore();
 	d3Restore();
@@ -1432,6 +1536,7 @@ void idlePrep() {
 	l12Apply();
 	cfgwApply();
 	if (pciDiag && pciCount) { pciSnapshot(pciSleep); pciSnaps++; }
+	amdPmcEnter();
 	const unsigned nb = gpe0Bytes;
 	for (unsigned i = 0; i < nb; i++) {
 		gpeStsStart[i] = inb(port(gpe0Sts, i));
@@ -1559,6 +1664,7 @@ void idleActive() {
 		outw(pm1En, (uint16_t)(inw(pm1En) & ~Pm1PwrBtn));
 		if (pm1 & Pm1PwrBtn) outw(pm1Sts, Pm1PwrBtn);
 	}
+	amdPmcExit();
 	cfgwRestore();
 	l12Restore();
 	d3Restore();
@@ -1950,6 +2056,19 @@ int pitHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 	return 0;
 }
 int amdCstateHandler(struct sysctl_oid *o, void *, int, struct sysctl_req *r) { return intHandler(o, &amdCstate, 0, 2, r); }
+int amdPmcHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+	int value = amdPmcOn;
+	const int error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error || !req->newptr) return error;
+	if (value != 0 && value != 1) return EINVAL;
+	if (__atomic_load_n(&shared.sleeping, __ATOMIC_ACQUIRE)) return EBUSY;
+	if (value == 1) {
+		const int err = amdPmcPrepare();
+		if (err) return err;
+	}
+	amdPmcOn = value;
+	return 0;
+}
 int periodHandler(struct sysctl_oid *o, void *, int, struct sysctl_req *r) { return intHandler(o, &periodMs, 5, 1000, r); }
 int replayHandler(struct sysctl_oid *o, void *, int, struct sysctl_req *r) { return intHandler(o, &ecReplay, 0, 1, r); }
 int pmcDiagHandler(struct sysctl_oid *o, void *, int, struct sysctl_req *r) {
@@ -2354,7 +2473,7 @@ int statHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 		" sleeps=%u reason=0x%x loops=%llu ms=%llu pkg_mw=%llu core_mw=%llu psys_mw=%llu hwp=0x%llx gpe_en=%s"
 		" ec_ign=%u ec_q=%x,%x,%x,%x userwake=%u gt=%d/0x%x hooks=%u/%u"
 		" mwait=%u period_ms=%d timer_irqs=%u core_c7_ms=%llu apic_found=0x%llx mwait_fail=%u"
-		 " pc=2:%u,3:%u,6:%u,7:%u,8:%u,9:%u,10:%u res_ok=0x%x ec_replay=%d replayed=%u/%u wake_gpe=%s gpe_sts=%s>%s lid_ec=%s lid=%d>%d/%u batt=%d/%u/%u battmsg=%u/%u/%u battcap=%06x quiet=%d/%u hpet=%d/%u/0x%x cfgw=%u/%u l12=%u/%u/%u l12_awake=%d/%u ish=%d/%u/%u/0x%x pit=%d/%u/0x%x>0x%x/0x%x idle=%u/%u/%u/0x%x/0x%x/%d/%u/0x%x idle_off=%d/%u/0x%x idle_ec=%d rtc_bc=0x%x/0x%x idle_route=%d/%u idle_cb=%d idle_pg=%08x/%08x,%08x/%08x,%08x/%08x,%08x/%08x idle_fn=0x%llx amd=%d tsc_dl=%d apic_ms=%llu amd_cs=%d cc6_port=0x%x",
+		 " pc=2:%u,3:%u,6:%u,7:%u,8:%u,9:%u,10:%u res_ok=0x%x ec_replay=%d replayed=%u/%u wake_gpe=%s gpe_sts=%s>%s lid_ec=%s lid=%d>%d/%u batt=%d/%u/%u battmsg=%u/%u/%u battcap=%06x quiet=%d/%u hpet=%d/%u/0x%x cfgw=%u/%u l12=%u/%u/%u l12_awake=%d/%u ish=%d/%u/%u/0x%x pit=%d/%u/0x%x>0x%x/0x%x idle=%u/%u/%u/0x%x/0x%x/%d/%u/0x%x idle_off=%d/%u/0x%x idle_ec=%d rtc_bc=0x%x/0x%x idle_route=%d/%u idle_cb=%d idle_pg=%08x/%08x,%08x/%08x,%08x/%08x,%08x/%08x idle_fn=0x%llx amd=%d tsc_dl=%d apic_ms=%llu amd_cs=%d cc6_port=0x%x amd_pmc=%d/%08x/%x/%x/%08x>%08x",
 		route, enabled, platformReady, lps0, pm1Sts, gpe0Sts, gpe0Bytes, ecCmd, ecData, ecGpe, kbc, intel, hwpCap, waitPkg, tscPerMs,
 		shared.sleeps, lastReason, lastLoops, lastMs, lastPkgMw, lastCoreMw, lastPsysMw, lastHwp, en,
 		ecIgnored, ecLast[0], ecLast[1], ecLast[2], ecLast[3], userWakes, gtReset, gtResult, hookCount, hookCalls,
@@ -2364,7 +2483,8 @@ int statHandler(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
 		idleType, idleQuiesces, idleSleeps, idlePm1EnHalt, idlePm1StsWake, idleWait, idleWaitUsed, idleLvt,
 		idleOff, idleOffs, idleOffFail, idleEcWake, idleRtcB, idleRtcC, orgAcpiIdle ? 1 : 0, idleRouted, idleCb,
 		idlePg[0], idlePg[1], idlePg[2], idlePg[3], idlePg[4], idlePg[5], idlePg[6], idlePg[7], reinterpret_cast<uint64_t>(idleOrgFunc),
-		amd, tscDeadlineCap, apicTicksPerMs, amdCstate, amdCStateBase);
+		amd, tscDeadlineCap, apicTicksPerMs, amdCstate, amdCStateBase,
+		amdPmcOn, amdPmcVer, amdPmcEnterRsp, amdPmcExitRsp, amdPmcIdleEnter, amdPmcIdleExit);
 	return sysctl_handle_string(oidp, statText, sizeof(statText), req);
 }
 
@@ -2409,6 +2529,7 @@ SYSCTL_NODE(_debug, OID_AUTO, s0ix, CTLFLAG_RW, 0, "S0ixSleep");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, enable, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, enableHandler, "I", "1 = sleep in s0ix instead of S3");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, wait, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, waitHandler, "I", "0 spin, 1 TPAUSE, 2 MWAIT/HLT + LAPIC timer");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, amd_cstate, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, amdCstateHandler, "I", "AMD wait 2: 0 HLT, 1 MWAIT C1, 2 CC6 I/O read");
+SYSCTL_PROC(_debug_s0ix, OID_AUTO, amd_pmc, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, amdPmcHandler, "I", "1 = send AMD PMC SMU OS_HINT for S0i3");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, period, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, periodHandler, "I", "wait 2: APIC timer period (ms)");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, ec_replay, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, replayHandler, "I", "1 = run consumed EC events' _Qxx after wake");
 SYSCTL_PROC(_debug_s0ix, OID_AUTO, pmc_diag, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, pmcDiagHandler, "I", "1 = PCH PMC snapshots around sleep");
@@ -2501,6 +2622,7 @@ void S0ix::install(KernelPatcher &patcher) {
 	sysctl_register_oid(&sysctl__debug_s0ix_enable);
 	sysctl_register_oid(&sysctl__debug_s0ix_wait);
 	sysctl_register_oid(&sysctl__debug_s0ix_amd_cstate);
+	sysctl_register_oid(&sysctl__debug_s0ix_amd_pmc);
 	sysctl_register_oid(&sysctl__debug_s0ix_period);
 	sysctl_register_oid(&sysctl__debug_s0ix_ec_replay);
 	sysctl_register_oid(&sysctl__debug_s0ix_pmc_diag);
